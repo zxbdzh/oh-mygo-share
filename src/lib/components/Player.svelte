@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onDestroy, onMount, untrack } from 'svelte';
 	import Lyrics from './Lyrics.svelte';
 	import Stage from './Stage.svelte';
 	import { createAudioSpectrum } from '../stage-audio';
@@ -24,7 +24,8 @@
 	let volume = $state(0.85);
 	let busy = $state(false);
 	let errorMessage = $state('');
-	let displayMode = $state<'lyrics' | 'stage'>('lyrics');
+	// 只用分享快照初始化，之后由收听者自由切换。
+	let displayMode = $state<'lyrics' | 'stage'>(untrack(() => share.defaultView ?? 'lyrics'));
 	let stageStyle = $state<StageStyle>('flow');
 	let stageIntensity = $state<StageIntensity>('standard');
 	let stageLanguage = $state<StageLanguage>('bilingual');
