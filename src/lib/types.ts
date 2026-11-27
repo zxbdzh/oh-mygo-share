@@ -1,4 +1,24 @@
-export type ShareTemplate = 'minimal' | 'cinema' | 'vinyl' | 'polaroid' | 'ticket';
+// 分享卡片模板名：前 5 个是桌面版的，已发布的分享还在用不能删；后 10 个对应 Android 端的卡片样式。
+// 服务端白名单和类型都从这份清单派生，避免两处各写一遍后漂移。
+export const SHARE_TEMPLATES = [
+	'minimal',
+	'cinema',
+	'vinyl',
+	'polaroid',
+	'ticket',
+	'spotify',
+	'rushed',
+	'vertical',
+	'couplet',
+	'album-art',
+	'hypnotic',
+	'quote',
+	'messy',
+	'brat',
+	'player'
+] as const;
+
+export type ShareTemplate = (typeof SHARE_TEMPLATES)[number];
 
 export type ShareLyricWord = {
 	text: string;

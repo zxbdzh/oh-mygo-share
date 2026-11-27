@@ -6,9 +6,10 @@ import { dirname, join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { processMediaFile } from './media-processor';
-import type { ShareHotComment, ShareLyricWord } from '../types';
+import type { ShareHotComment, ShareLyricWord, ShareTemplate } from '../types';
+import { SHARE_TEMPLATES } from '../types';
 
-const templates = new Set(['minimal', 'cinema', 'vinyl', 'polaroid', 'ticket']);
+const templates = new Set<string>(SHARE_TEMPLATES);
 const maxMetadataBytes = 1024 * 1024;
 const maxLyrics = 5000;
 const maxDurationMs = 24 * 60 * 60 * 1000;
@@ -33,7 +34,7 @@ export type ShareMetadata = {
 	trackId: string;
 	playbackId?: string;
 	quality: 'standard' | 'high' | 'lossless';
-	template: 'minimal' | 'cinema' | 'vinyl' | 'polaroid' | 'ticket';
+	template: ShareTemplate;
 	cardSquare: boolean;
 	defaultView?: 'lyrics' | 'stage';
 	mode: 'full' | 'clip';

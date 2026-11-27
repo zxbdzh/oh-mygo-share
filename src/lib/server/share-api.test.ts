@@ -77,6 +77,25 @@ describe('share management HTTP API', () => {
 		expect(await invalid.json()).toEqual({ error: 'invalid_metadata', field: 'defaultView' });
 	});
 
+	// 模板名同时决定卡片和听歌页的视觉：桌面版 5 个、Android 端 10 个都必须被接受，其它值拒绝。
+	it('accepts every card template name and rejects unknown ones', async () => {
+		const headers = { authorization: 'Bearer local-test-token', 'content-type': 'application/json' };
+		const lookup = (template: string) => api.fetch(new Request('http://share.test/api/shares/reuse', {
+			method: 'POST', headers, body: JSON.stringify({ ...metadata, template })
+		}));
+		const templates = [
+			'minimal', 'cinema', 'vinyl', 'polaroid', 'ticket',
+			'spotify', 'rushed', 'vertical', 'couplet', 'album-art', 'hypnotic', 'quote', 'messy', 'brat', 'player'
+		];
+		for (const template of templates) {
+			// 没有同快照的已发布分享时返回 204；能走到这一步就说明模板名通过了校验
+			expect((await lookup(template)).status, template).toBe(204);
+		}
+		const invalid = await lookup('unknown');
+		expect(invalid.status).toBe(400);
+		expect(await invalid.json()).toEqual({ error: 'invalid_metadata', field: 'template' });
+	});
+
 	it('reuses an identical published snapshot without renewing or opening it', async () => {
 		await api.close();
 		let clock = new Date('2026-11-17T00:00:00Z');
