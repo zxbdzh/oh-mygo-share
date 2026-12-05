@@ -55,11 +55,18 @@ export type ShareMetadata = {
 	coverHash?: string;
 };
 
+export type WeChatShareConfig = {
+	appId: string;
+	appSecret: string;
+};
+
 export type ShareApiOptions = {
 	databasePath: string;
 	mediaDirectory: string;
 	adminToken: string;
 	publicOrigin?: string;
+	/** 配置后才会下发微信分享页，并由服务端代取一次性 ticket；AppSecret 只留在服务端。 */
+	wechat?: WeChatShareConfig;
 	maxUploadBytes?: number;
 	maxStorageBytes?: number;
 	maxConcurrentJobs?: number;
@@ -249,6 +256,14 @@ export function createShareApi(options: ShareApiOptions) {
 	const processorWaiters: Array<() => void> = [];
 	const mediaProcessor = options.mediaProcessor ?? processMediaFile;
 	const publicOrigin = parsePublicOrigin(options.publicOrigin ?? 'http://localhost:3000');
+	// 任一项缺失都视为未启用，避免下发一个打不开的微信分享页。
+	const wechat =
+		options.wechat?.appId && options.wechat.appSecret ? options.wechat : undefined;
+	// 桌面端只接受 HTTPS 分享页；http 部署下不下发入口，避免出现点了没反应的按钮。
+	const wechatPageEnabled = Boolean(wechat) && publicOrigin.startsWith('https://');
+	let wechatAccessToken: { value: string; refreshAt: number } | undefined;
+	let wechatAccessTokenRequest: Promise<string> | undefined;
+	const wechatTicketCalls = new Map<string, number[]>();
 	const processingJobs = new Set<Promise<void>>();
 	const recoveryTask = recoverInterruptedJobs();
 
@@ -287,6 +302,9 @@ export function createShareApi(options: ShareApiOptions) {
 				}
 				if (parts[3] === 'cover' && request.method === 'GET') {
 					return streamPublicCover(parts[2]);
+				}
+				if (parts[3] === 'wechat-ticket' && request.method === 'POST') {
+					return issueWeChatTicket(parts[2]);
 				}
 			}
 			if (
@@ -340,7 +358,7 @@ export function createShareApi(options: ShareApiOptions) {
 		const hash = createHash('sha256').update(JSON.stringify(parsed.value)).digest('hex');
 		// 复用只查询完整快照，不算一次听歌访问，也不延长原分享有效期。
 		const row = findReusableShare.get(hash, now().toISOString()) as ShareRow | undefined;
-		return row ? json(shareDetails(row, publicOrigin), 200) : new Response(null, { status: 204 });
+		return row ? json(shareDetails(row, publicOrigin, wechatPageEnabled), 200) : new Response(null, { status: 204 });
 	}
 
 	async function createShare(request: Request): Promise<Response> {
@@ -395,7 +413,7 @@ export function createShareApi(options: ShareApiOptions) {
 			if (outcome.kind === 'conflict') return json({ error: 'idempotency_conflict' }, 409);
 			if (outcome.row.status === 'ready') {
 				const readyShare = findById.get({ id: outcome.row.id }) as ShareRow | undefined;
-				if (readyShare) return json(shareDetails(readyShare, publicOrigin), 200);
+				if (readyShare) return json(shareDetails(readyShare, publicOrigin, wechatPageEnabled), 200);
 			}
 			return json(
 				{
@@ -414,7 +432,7 @@ export function createShareApi(options: ShareApiOptions) {
 			row.status = 'expired';
 			scheduleCleanup();
 		}
-		return row ? json(shareDetails(row, publicOrigin), 200) : json({ error: 'not_found' }, 404);
+		return row ? json(shareDetails(row, publicOrigin, wechatPageEnabled), 200) : json({ error: 'not_found' }, 404);
 	}
 
 	function getShares(url: URL): Response {
@@ -832,6 +850,93 @@ export function createShareApi(options: ShareApiOptions) {
 		}
 	}
 
+	async function issueWeChatTicket(token: string): Promise<Response> {
+		if (!wechat) return json({ error: 'wechat_unavailable' }, 404);
+		const row = findByPublicToken.get({ token }) as ShareRow | undefined;
+		if (!row) return json({ error: 'not_found' }, 404);
+		const accessError = publicAccessError(row);
+		if (accessError) return accessError;
+
+		// 微信 PC OpenSDK 按用户限制每秒 1 次、每分钟 5 次；服务端先按分享令牌挡住明显滥用。
+		const timestamp = now().getTime();
+		const recent = (wechatTicketCalls.get(token) ?? []).filter((at) => timestamp - at < 60_000);
+		if (recent.length >= 5) {
+			wechatTicketCalls.set(token, recent);
+			return json({ error: 'wechat_rate_limited' }, 429, { 'retry-after': '15' });
+		}
+		recent.push(timestamp);
+		wechatTicketCalls.set(token, recent);
+
+		try {
+			const ticket = await requestWeChatTicket(wechat);
+			return json({ appId: wechat.appId, ticket }, 200);
+		} catch {
+			return json({ error: 'wechat_ticket_failed' }, 502);
+		}
+	}
+
+	// 票据五分钟内只能用一次，不做缓存；access_token 才有两小时有效期。
+	async function requestWeChatTicket(config: WeChatShareConfig): Promise<string> {
+		const accessToken = await wechatAccessTokenFor(config);
+		const response = await fetch(
+			`https://api.weixin.qq.com/cgi-bin/pcopensdk/ticket?access_token=${encodeURIComponent(accessToken)}`,
+			{
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ ticket_type: 'pcopensdk' }),
+				signal: AbortSignal.timeout(10_000)
+			}
+		);
+		const data = (await response.json()) as {
+			ticket?: unknown;
+			errcode?: unknown;
+			errmsg?: unknown;
+		};
+		if (!response.ok || typeof data.ticket !== 'string' || !data.ticket) {
+			// 票据失败常见于 access_token 已过期；清缓存让下一次请求重新换取。
+			wechatAccessToken = undefined;
+			if (typeof data.errcode === 'number') {
+				console.error('WeChat ticket request failed', data.errcode, String(data.errmsg ?? ''));
+			}
+			throw new Error('wechat_ticket_failed');
+		}
+		return data.ticket;
+	}
+
+	function wechatAccessTokenFor(config: WeChatShareConfig): Promise<string> {
+		const timestamp = now().getTime();
+		if (wechatAccessToken && wechatAccessToken.refreshAt > timestamp) {
+			return Promise.resolve(wechatAccessToken.value);
+		}
+		// 并发请求共用一次换取，避免重复获取让上一个 access_token 失效。
+		if (!wechatAccessTokenRequest) {
+			const request = fetchWeChatAccessToken(config).finally(() => {
+				if (wechatAccessTokenRequest === request) wechatAccessTokenRequest = undefined;
+			});
+			wechatAccessTokenRequest = request;
+		}
+		return wechatAccessTokenRequest;
+	}
+
+	async function fetchWeChatAccessToken(config: WeChatShareConfig): Promise<string> {
+		const response = await fetch(
+			`https://api.weixin.qq.com/cgi-bin/token?grant_type=client_credential&appid=${encodeURIComponent(config.appId)}&secret=${encodeURIComponent(config.appSecret)}`,
+			{ signal: AbortSignal.timeout(10_000) }
+		);
+		const data = (await response.json()) as { access_token?: unknown; expires_in?: unknown };
+		if (!response.ok || typeof data.access_token !== 'string' || !data.access_token) {
+			throw new Error('wechat_access_token_failed');
+		}
+		const lifetime =
+			typeof data.expires_in === 'number' && data.expires_in > 120 ? data.expires_in : 7200;
+		// 提前一分钟刷新；微信在刷新后的五分钟内仍接受旧 token。
+		wechatAccessToken = {
+			value: data.access_token,
+			refreshAt: now().getTime() + (lifetime - 60) * 1000
+		};
+		return data.access_token;
+	}
+
 	function validListenSession(token: string, sessionId: string) {
 		const session = findListenSession.get(token, sessionId) as
 			| { id: string; last_active_at: string; closed_at: string | null; share_id: string }
@@ -1021,12 +1126,19 @@ async function writeBoundedUpload(
 	return total;
 }
 
-function shareDetails(row: ShareRow, publicOrigin: string): Record<string, unknown> {
+function shareDetails(
+	row: ShareRow,
+	publicOrigin: string,
+	wechatEnabled: boolean
+): Record<string, unknown> {
+	const ready = row.status === 'ready';
 	return {
 		id: row.id,
 		status: row.status,
 		metadata: JSON.parse(row.metadata_json),
-		...(row.status === 'ready' ? { url: `${publicOrigin}/s/${row.public_token}` } : {}),
+		...(ready ? { url: `${publicOrigin}/s/${row.public_token}` } : {}),
+		// 只有服务端真的能发微信卡片时才下发页面地址；客户端据此决定是否显示入口。
+		...(ready && wechatEnabled ? { wechatShareUrl: `${publicOrigin}/s/${row.public_token}/wechat` } : {}),
 		...(row.expires_at ? { expiresAt: row.expires_at } : {}),
 		...(row.last_opened_at ? { lastOpenedAt: row.last_opened_at } : {}),
 		...(row.error_code ? { error: row.error_code } : {})

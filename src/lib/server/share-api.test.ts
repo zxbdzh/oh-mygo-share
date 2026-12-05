@@ -1,7 +1,7 @@
 import { copyFile, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createShareApi } from './share-api';
 
 const metadata = {
@@ -32,6 +32,7 @@ describe('share management HTTP API', () => {
 	});
 
 	afterEach(async () => {
+		vi.unstubAllGlobals();
 		await api.close();
 		await rm(directory, { recursive: true, force: true });
 	});
@@ -75,6 +76,112 @@ describe('share management HTTP API', () => {
 		const invalid = await lookup({ ...snapshot, defaultView: 'unknown' });
 		expect(invalid.status).toBe(400);
 		expect(await invalid.json()).toEqual({ error: 'invalid_metadata', field: 'defaultView' });
+	});
+
+	// 没配置微信凭据时不能下发页面地址，否则桌面会显示一个点了才知道不可用的入口。
+	it('omits the WeChat page and ticket endpoint without credentials', async () => {		await api.close();
+		api = createShareApi({
+			databasePath: join(directory, 'shares.sqlite'), mediaDirectory: join(directory, 'media'),
+			adminToken: 'local-test-token',
+			mediaProcessor: async (source, output) => {
+				await copyFile(source, output);
+				return { mimeType: 'audio/mpeg', durationMs: 180_000 };
+			}
+		});
+		const headers = { authorization: 'Bearer local-test-token', 'content-type': 'application/json' };
+		const created = await api.fetch(new Request('http://share.test/api/shares', {
+			method: 'POST', headers: { ...headers, 'idempotency-key': 'wechat-disabled' },
+			body: JSON.stringify(metadata)
+		}));
+		const share = await created.json();
+		await api.fetch(new Request(`http://share.test/api/shares/${share.id}/audio`, {
+			method: 'PUT', headers: { ...headers, 'content-type': 'audio/mpeg' }, body: new Uint8Array([1, 2, 3, 4])
+		}));
+		let detail: { status?: string; url?: string; wechatShareUrl?: string } = {};
+		await expect.poll(async () => {
+			detail = await (await api.fetch(new Request(`http://share.test/api/shares/${share.id}`, { headers }))).json();
+			return detail.status;
+		}).toBe('ready');
+		expect(detail.wechatShareUrl).toBeUndefined();
+		const token = new URL(detail.url!).pathname.split('/').at(-1);
+		const response = await api.fetch(new Request(`http://share.test/api/public/${token}/wechat-ticket`, { method: 'POST' }));
+		expect(response.status).toBe(404);
+		expect(await response.json()).toEqual({ error: 'wechat_unavailable' });
+	});
+
+	// ticket 五分钟内单次有效，access_token 两小时有效：缓存 token、每次单独换 ticket，并限制滥用。
+	it('publishes the WeChat page and issues single-use tickets only when configured', async () => {
+		await api.close();
+		let clock = new Date('2026-11-17T00:00:00Z');
+		api = createShareApi({
+			databasePath: join(directory, 'shares.sqlite'), mediaDirectory: join(directory, 'media'),
+			adminToken: 'local-test-token', now: () => new Date(clock),
+			publicOrigin: 'https://share.example',
+			wechat: { appId: 'wx-share', appSecret: 'share-secret' },
+			mediaProcessor: async (source, output) => {
+				await copyFile(source, output);
+				return { mimeType: 'audio/mpeg', durationMs: 180_000 };
+			}
+		});
+		const calls: string[] = [];
+		vi.stubGlobal('fetch', async (input: string | URL | Request) => {
+			const url = String(input);
+			calls.push(url);
+			if (url.includes('/cgi-bin/token')) {
+				return new Response(JSON.stringify({ access_token: 'wechat-access', expires_in: 7200 }));
+			}
+			if (url.includes('/cgi-bin/pcopensdk/ticket')) {
+				return new Response(JSON.stringify({ ticket: 'pc-ticket' }));
+			}
+			throw new Error(`unexpected WeChat request: ${url}`);
+		});
+		const headers = { authorization: 'Bearer local-test-token', 'content-type': 'application/json' };
+		const created = await api.fetch(new Request('http://share.test/api/shares', {
+			method: 'POST', headers: { ...headers, 'idempotency-key': 'wechat-enabled' },
+			body: JSON.stringify(metadata)
+		}));
+		const share = await created.json();
+		await api.fetch(new Request(`http://share.test/api/shares/${share.id}/audio`, {
+			method: 'PUT', headers: { ...headers, 'content-type': 'audio/mpeg' }, body: new Uint8Array([1, 2, 3, 4])
+		}));
+		let detail: { status?: string; url?: string; wechatShareUrl?: string } = {};
+		await expect.poll(async () => {
+			detail = await (await api.fetch(new Request(`http://share.test/api/shares/${share.id}`, { headers }))).json();
+			return detail.status;
+		}).toBe('ready');
+		const token = new URL(detail.url!).pathname.split('/').at(-1);
+		expect(detail.wechatShareUrl).toBe(`https://share.example/s/${token}/wechat`);
+
+		const issue = () => api.fetch(new Request(`http://share.test/api/public/${token}/wechat-ticket`, { method: 'POST' }));
+		const first = await issue();
+		expect(first.status).toBe(200);
+		expect(await first.json()).toEqual({ appId: 'wx-share', ticket: 'pc-ticket' });
+		for (let index = 0; index < 4; index++) expect((await issue()).status).toBe(200);
+		expect((await issue()).status).toBe(429);
+		expect(calls.filter((url) => url.includes('/cgi-bin/token'))).toHaveLength(1);
+		expect(calls.filter((url) => url.includes('/pcopensdk/ticket'))).toHaveLength(5);
+
+		// 过了限频窗口可以继续；token 到期前不重复换取，到期后重新换取。
+		clock = new Date(clock.getTime() + 61_000);
+		expect((await issue()).status).toBe(200);
+		clock = new Date(clock.getTime() + 2 * 60 * 60 * 1000);
+		expect((await issue()).status).toBe(200);
+		expect(calls.filter((url) => url.includes('/cgi-bin/token'))).toHaveLength(2);
+
+		// http 部署下微信页打不开 PC OpenSDK，不下发入口，避免桌面出现点了没反应的按钮。
+		await api.close();
+		api = createShareApi({
+			databasePath: join(directory, 'shares.sqlite'), mediaDirectory: join(directory, 'media'),
+			adminToken: 'local-test-token', now: () => new Date(clock),
+			publicOrigin: 'http://share.test',
+			wechat: { appId: 'wx-share', appSecret: 'share-secret' }
+		});
+		const insecure = await (await api.fetch(new Request(`http://share.test/api/shares/${share.id}`, { headers }))).json();
+		expect(insecure.wechatShareUrl).toBeUndefined();
+
+		// 分享过期后页面和票据都必须失效。
+		clock = new Date(clock.getTime() + 25 * 60 * 60 * 1000);
+		expect((await issue()).status).toBe(410);
 	});
 
 	// 模板名同时决定卡片和听歌页的视觉：桌面版 5 个、Android 端 10 个都必须被接受，其它值拒绝。
