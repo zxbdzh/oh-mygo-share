@@ -18,20 +18,10 @@ export function getShareApi(): ShareApi {
 	}
 
 	const dataDirectory = resolve(process.env.SHARE_DATA_DIRECTORY ?? './data');
-	const wechatAppId = process.env.WECHAT_APP_ID?.trim() ?? '';
-	const wechatAppSecret = process.env.WECHAT_APP_SECRET?.trim() ?? '';
-	if ((wechatAppId === '') !== (wechatAppSecret === '')) {
-		console.warn('Set both WECHAT_APP_ID and WECHAT_APP_SECRET to enable WeChat sharing');
-	}
 	api = createShareApi({
 		databasePath: resolve(process.env.SHARE_DATABASE_PATH ?? `${dataDirectory}/shares.sqlite`),
 		mediaDirectory: resolve(process.env.SHARE_MEDIA_DIRECTORY ?? `${dataDirectory}/media`),
 		adminToken,
-		// 微信分享是可选能力；没有凭据时分享详情不下发 wechatShareUrl，客户端隐藏入口。
-		wechat:
-			wechatAppId && wechatAppSecret
-				? { appId: wechatAppId, appSecret: wechatAppSecret }
-				: undefined,
 		maxUploadBytes: positiveInteger('SHARE_MAX_UPLOAD_BYTES', 512 * 1024 * 1024),
 		maxStorageBytes: positiveInteger('SHARE_MAX_STORAGE_BYTES', 10 * 1024 * 1024 * 1024),
 		maxConcurrentJobs: positiveInteger('SHARE_MAX_CONCURRENT_JOBS', 2),

@@ -29,21 +29,6 @@ Oh MyGo Music 的独立自托管听歌分享服务。分享者上传音频副本
 
 分享者可以撤销链接。撤销或过期后不允许开始新的收听；已经开始的会话仍可听完，但连续暂停或断联 15 分钟后结束。已经送达接收者设备的音频无法追回。
 
-## 发送到微信
-
-桌面分享面板的「发送到微信」会打开本服务的 `/s/:token/wechat?target=online|source` 页面，由页面里的微信 PC OpenSDK 把当前分享作为网页卡片发到微信聊天。卡片显示「歌名 - 歌手」、歌手描述和分享封面；`target=online` 点开是在线听歌页，`target=source` 优先用分享时记录的原曲链接，没有可用地址时回退在线听歌页。
-
-这是可选能力，配置由微信开放平台决定，服务本身无法代办：
-
-1. 在 [微信开放平台](https://open.weixin.qq.com/) 拥有已审核通过的「网站应用」，并取得 AppID 与 AppSecret。
-2. 在网站应用里登记业务域名，把校验文件放到域名根目录；该域名必须与 `PUBLIC_ORIGIN` 一致且为 HTTPS。
-3. 在微信开发者平台为网站应用开通「发送给朋友」权限。该能力目前仍在灰度，发起分享的电脑需要登录微信 4.1.0 及以上版本。
-4. 在 `.env` 中同时填写 `WECHAT_APP_ID` 和 `WECHAT_APP_SECRET` 并重启服务。
-
-两项凭据都配置后，创建、查询和复用分享的响应才会带上 `wechatShareUrl`；未配置或 `PUBLIC_ORIGIN` 不是 HTTPS 时不下发该字段，桌面端会隐藏微信入口（本地 http 开发看不到入口属于预期）。AppSecret 只留在服务端：服务用它换取两小时有效的 access_token，再为每次发送换取五分钟内单次有效的 ticket，页面只拿到 ticket。公开的票据接口按分享链接限频（每分钟 5 次），已过期或被撤销的分享不能换取票据。
-
-微信能力不可用或发送失败时，页面会给出原因并保留「复制链接」，可改为在微信里手动发送。若不需要微信分享，不填这两项即可，其余功能不受影响。
-
 ## 管理 API
 
 所有管理接口均需 `Authorization: Bearer <SHARE_ADMIN_TOKEN>`。
@@ -56,7 +41,7 @@ Oh MyGo Music 的独立自托管听歌分享服务。分享者上传音频副本
 - `PUT /api/shares/:id/audio`：上传所选音频；校验及片段裁剪成功后才发布链接。
 - `DELETE /api/shares/:id`：撤销分享。
 
-配置微信分享后，已完成分享的详情响应会额外包含 `wechatShareUrl`，指向 `/s/:token/wechat`。公开页面打开时发送 `POST /api/public/:token/open`；微信页按需发送 `POST /api/public/:token/wechat-ticket` 换取一次性 ticket；播放时创建收听会话，音频请求携带会话标识并支持 HTTP Range。`GET /healthz` 用于运行状态检查。
+公开页面打开时发送 `POST /api/public/:token/open`；播放时创建收听会话，音频请求携带会话标识并支持 HTTP Range。`GET /healthz` 用于运行状态检查。
 
 ## 本地开发
 
