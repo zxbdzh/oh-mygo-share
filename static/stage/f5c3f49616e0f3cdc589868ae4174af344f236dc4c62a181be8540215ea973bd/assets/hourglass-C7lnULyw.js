@@ -1,0 +1,1 @@
+import{n as e,t}from"./hourglass-BVVlMuX2.js";export{e as __iconData,t as default};

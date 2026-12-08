@@ -1,0 +1,1 @@
+import{t as e}from"./createLucideIcon-CQY2ECfR.js";var t={name:`separator-vertical`,size:24,node:[[`path`,{d:`M12 3v18`,key:`108xh3`}],[`path`,{d:`m16 16 4-4-4-4`,key:`1js579`}],[`path`,{d:`m8 8-4 4 4 4`,key:`1whems`}]]};t.node;var n=e(t);export{t as n,n as t};

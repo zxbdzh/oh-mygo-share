@@ -1,0 +1,1 @@
+import{n as e,t}from"./disc-3-DuUCxKGf.js";export{e as __iconData,t as default};

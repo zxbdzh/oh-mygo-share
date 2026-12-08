@@ -77,6 +77,60 @@ describe('share management HTTP API', () => {
 		expect(await invalid.json()).toEqual({ error: 'invalid_metadata', field: 'defaultView' });
 	});
 
+	// 有效舞台快照参与分享复用，并原样提供给听众；坏主题不能阻塞分享。
+	it('preserves valid stage snapshots and drops invalid blocks without rejecting creation', async () => {
+		await api.close();
+		api = createShareApi({
+			databasePath: join(directory, 'shares.sqlite'), mediaDirectory: join(directory, 'media'),
+			adminToken: 'local-test-token',
+			mediaProcessor: async (source, output) => {
+				await copyFile(source, output);
+				return { mimeType: 'audio/mpeg', durationMs: 180_000 };
+			}
+		});
+		const headers = { authorization: 'Bearer local-test-token', 'content-type': 'application/json' };
+		const create = (id: string, value: unknown) => api.fetch(new Request('http://share.test/api/shares', {
+			method: 'POST', headers: { ...headers, 'idempotency-key': id }, body: JSON.stringify(value)
+		}));
+		const lookup = (value: unknown) => api.fetch(new Request('http://share.test/api/shares/reuse', {
+			method: 'POST', headers, body: JSON.stringify(value)
+		}));
+		const light = { background: '#eeeedd', primary: '#222222', secondary: '#334455', accent: '#AA4321' };
+		const dark = { background: '#152333', primary: '#fff5da', secondary: '#a4c3d4', accent: '#f8ba62' };
+		const stageTheme = { light, dark, wordColors: [{ word: 'Blue', color: '#3399ff' }], lyricsIcons: ['Moon'] };
+		const stage = { stageStyle: '', stageAppearance: 'light', stageTheme };
+		const snapshot = { ...metadata, defaultView: 'stage', ...stage };
+		const created = await create('stage-snapshot', snapshot);
+		expect(created.status).toBe(201);
+		const { id } = await created.json();
+		await api.fetch(new Request(`http://share.test/api/shares/${id}/audio`, {
+			method: 'PUT', headers: { ...headers, 'content-type': 'audio/mpeg' }, body: new Uint8Array([1, 2, 3, 4])
+		}));
+		await expect.poll(async () => (await lookup(snapshot)).status).toBe(200);
+		const { url } = await (await lookup(snapshot)).json();
+		const token = new URL(url).pathname.split('/').at(-1);
+		const published = await (await api.fetch(new Request(`http://share.test/api/public/${token}`))).json();
+		expect(published).toMatchObject({ defaultView: 'stage', ...stage });
+		expect((await lookup({ ...snapshot, stageAppearance: 'dark' })).status).toBe(204);
+
+		const invalid = [
+			{ stageStyle: 'classic' },
+			{ stageAppearance: 'system' },
+			{ stageTheme: { ...stageTheme, light: { ...light, accent: '#aa4321\n' } } },
+			{ stageTheme: { ...stageTheme, lyricsIcons: ['NotAnIcon'] } },
+			{ stageTheme: { ...stageTheme, lyricsIcons: Array(13).fill('Moon') } },
+			{ stageTheme: { ...stageTheme, wordColors: Array(21).fill(stageTheme.wordColors[0]) } },
+			{ stageTheme: { ...stageTheme, wordColors: [{ word: ' ', color: '#3399ff' }] } }
+		];
+		for (const [index, patch] of invalid.entries()) {
+			const response = await create(`stage-invalid-${index}`, { ...snapshot, ...patch });
+			expect(response.status).toBe(201);
+			const stored = (await response.json()).metadata;
+			expect(stored.defaultView).toBe('stage');
+			for (const key of Object.keys(stage)) expect(stored).not.toHaveProperty(key);
+		}
+	});
+
 	// 模板名同时决定卡片和听歌页的视觉：桌面版 5 个、Android 端 10 个都必须被接受，其它值拒绝。
 	it('accepts every card template name and rejects unknown ones', async () => {
 		const headers = { authorization: 'Bearer local-test-token', 'content-type': 'application/json' };

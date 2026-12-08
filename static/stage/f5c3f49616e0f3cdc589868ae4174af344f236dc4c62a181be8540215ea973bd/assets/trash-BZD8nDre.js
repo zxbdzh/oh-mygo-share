@@ -1,0 +1,1 @@
+import{n as e,t}from"./trash-C9ZZbPcb.js";export{e as __iconData,t as default};

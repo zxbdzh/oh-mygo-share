@@ -1,0 +1,1 @@
+import{n as e,t}from"./wind-y9Ud4fcG.js";export{e as __iconData,t as default};

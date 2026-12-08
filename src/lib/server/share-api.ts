@@ -6,10 +6,14 @@ import { dirname, join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { processMediaFile } from './media-processor';
-import type { ShareHotComment, ShareLyricWord, ShareTemplate } from '../types';
+import type { ShareHotComment, ShareLyricWord, ShareStagePalette, ShareStageSnapshot, ShareStageTheme, ShareTemplate } from '../types';
 import { SHARE_TEMPLATES } from '../types';
+import { SHARED_STAGE_STYLES } from '../shared-stage-styles';
 
 const templates = new Set<string>(SHARE_TEMPLATES);
+const stageStyles = new Set<string>(SHARED_STAGE_STYLES);
+// 与桌面 ai.StageTheme 的本地图标白名单一致，不能使用外部素材地址。
+const stageIcons = new Set('Sun Moon Star Cloud Waves Music Heart Flower Snowflake Flame Wind Sparkles Umbrella Feather Leaf Rainbow'.split(' '));
 const maxMetadataBytes = 1024 * 1024;
 const maxLyrics = 5000;
 const maxDurationMs = 24 * 60 * 60 * 1000;
@@ -26,7 +30,7 @@ const acceptedMediaTypes = new Set([
 	'audio/x-wav'
 ]);
 
-export type ShareMetadata = {
+export type ShareMetadata = ShareStageSnapshot & {
 	title: string;
 	artists: string;
 	sourceId: string;
@@ -693,6 +697,7 @@ export function createShareApi(options: ShareApiOptions) {
 			template: metadata.template,
 			cardSquare: metadata.cardSquare,
 			defaultView: metadata.defaultView ?? 'lyrics',
+			...parseStageSnapshot(metadata),
 			mode: metadata.mode,
 			durationMs: row.duration_ms,
 			lyrics,
@@ -1302,6 +1307,7 @@ function parseMetadata(value: unknown): { ok: true; value: ShareMetadata } | { o
 			template: template as ShareMetadata['template'],
 			cardSquare,
 			...(defaultView === undefined ? {} : { defaultView }),
+			...parseStageSnapshot(value),
 			mode,
 			durationMs,
 			lyrics,
@@ -1312,6 +1318,58 @@ function parseMetadata(value: unknown): { ok: true; value: ShareMetadata } | { o
 			...(coverHash ? { coverHash } : {})
 		}
 	};
+}
+
+// 舞台是可选快照；任何字段无效都丢弃整块，保留分享并由播放器做封面取色。
+function parseStageSnapshot(value: Record<string, unknown>): ShareStageSnapshot {
+	const { stageStyle, stageAppearance, stageTheme } = value;
+	if (stageStyle !== undefined && (typeof stageStyle !== 'string' || !stageStyles.has(stageStyle))) return {};
+	if (stageAppearance !== undefined && stageAppearance !== 'light' && stageAppearance !== 'dark') return {};
+	const theme = stageTheme === undefined ? undefined : parseStageTheme(stageTheme);
+	if (theme === null) return {};
+	return {
+		...(stageStyle === undefined ? {} : { stageStyle }),
+		...(stageAppearance === undefined ? {} : { stageAppearance }),
+		...(theme === undefined ? {} : { stageTheme: theme })
+	};
+}
+
+function parseStageTheme(value: unknown): ShareStageTheme | null {
+	if (!isRecord(value) || Object.keys(value).some((key) => !['light', 'dark', 'wordColors', 'lyricsIcons'].includes(key))) return null;
+	const light = parseStagePalette(value.light);
+	const dark = parseStagePalette(value.dark);
+	if (!light || !dark) return null;
+	const theme: ShareStageTheme = { light, dark };
+	if (value.wordColors !== undefined) {
+		if (!Array.isArray(value.wordColors) || value.wordColors.length > 20) return null;
+		theme.wordColors = [];
+		for (const entry of value.wordColors) {
+			if (!isRecord(entry) || Object.keys(entry).length !== 2 || typeof entry.word !== 'string' ||
+				!entry.word.trim() || [...entry.word].length > 48 || !isStageColor(entry.color)) return null;
+			theme.wordColors.push({ word: entry.word, color: entry.color });
+		}
+	}
+	if (value.lyricsIcons !== undefined) {
+		if (!Array.isArray(value.lyricsIcons) || value.lyricsIcons.length > 12) return null;
+		theme.lyricsIcons = [];
+		for (const icon of value.lyricsIcons) {
+			if (typeof icon !== 'string' || !stageIcons.has(icon)) return null;
+			theme.lyricsIcons.push(icon);
+		}
+	}
+	return theme;
+}
+
+function parseStagePalette(value: unknown): ShareStagePalette | null {
+	if (!isRecord(value) || Object.keys(value).length !== 4) return null;
+	const { background, primary, secondary, accent } = value;
+	return isStageColor(background) && isStageColor(primary) && isStageColor(secondary) && isStageColor(accent)
+		? { background, primary, secondary, accent }
+		: null;
+}
+
+function isStageColor(value: unknown): value is string {
+	return typeof value === 'string' && value.length === 7 && /^#[a-f0-9]{6}$/i.test(value);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

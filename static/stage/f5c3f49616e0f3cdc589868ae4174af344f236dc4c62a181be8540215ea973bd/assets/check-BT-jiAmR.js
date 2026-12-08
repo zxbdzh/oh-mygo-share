@@ -1,0 +1,1 @@
+import{n as e,t}from"./check-BIRumF_Z.js";export{e as __iconData,t as default};

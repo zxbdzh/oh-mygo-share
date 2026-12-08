@@ -1,0 +1,3 @@
+# 舞台包按字节校验哈希，禁止 Git 改写换行。
+static/stage/** -text
+static/stage-previews/** -text

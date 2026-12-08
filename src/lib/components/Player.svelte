@@ -1,12 +1,11 @@
 <script lang="ts">
 	import { onDestroy, onMount, untrack } from 'svelte';
 	import Lyrics from './Lyrics.svelte';
-	import Stage from './Stage.svelte';
+	import SharedStage from './SharedStage.svelte';
+	import StageSettings from './StageSettings.svelte';
+	import { SHARED_STAGE_STYLES } from '../shared-stage-styles';
 	import { createAudioSpectrum } from '../stage-audio';
-	import {
-		stageIntensities, stageLanguages, stagePreferences, stageStyles,
-		type StageIntensity, type StageLanguage, type StageStyle
-	} from '../stage';
+	import { stagePreferences, type StageIntensity, type StageLanguage } from '../stage';
 	import type { Session, ShareMetadata } from '../types';
 
 	type Props = {
@@ -15,32 +14,40 @@
 	};
 
 	let { share, token }: Props = $props();
+	let shell: HTMLDivElement;
+	let canFullscreen = $state(false);
+	let fullscreen = $state(false);
+	let controlsHidden = $state(false);
+	let settingsOpen = $state(false);
+	let chromeHeight = $state(0);
+	let hideTimer: ReturnType<typeof setTimeout> | undefined;
 	let audio = $state<HTMLAudioElement | null>(null);
 	let sessionId = $state<string | null>(null);
 	let audioUrl = $state('');
 	let playing = $state(false);
 	let currentTimeMs = $state(0);
-	let durationMs = $state(0);
+	let pendingSeekMs: number | undefined;
+	let durationMs = $state(untrack(() => share.durationMs));
 	let volume = $state(0.85);
 	let busy = $state(false);
 	let errorMessage = $state('');
 	// 只用分享快照初始化，之后由收听者自由切换。
 	let displayMode = $state<'lyrics' | 'stage'>(untrack(() => share.defaultView ?? 'lyrics'));
-	let stageStyle = $state<StageStyle>('flow');
+	let stageStyle = $state<string>(untrack(() => SHARED_STAGE_STYLES.some((id) => id === share.stageStyle) ? share.stageStyle! : ''));
 	let stageIntensity = $state<StageIntensity>('standard');
 	let stageLanguage = $state<StageLanguage>('bilingual');
 	let stageSparks = $state(false);
+	let sparksAvailable = $state(false);
 	let stageHotComments = $state(true);
 	let preferencesLoaded = $state(false);
 	let spectrum: ReturnType<typeof createAudioSpectrum> | undefined;
 	const getLevels = () => spectrum?.levels() ?? null;
 	let activityInterval: ReturnType<typeof setInterval> | undefined;
+	const chromeHidden = $derived(displayMode === 'stage' && controlsHidden && !settingsOpen && !errorMessage);
 
 	onMount(() => {
-		durationMs = share.durationMs;
 		try {
 			const saved = stagePreferences(JSON.parse(localStorage.getItem('oh-mygo-share:stage:v1') ?? '{}'));
-			stageStyle = saved.style;
 			stageIntensity = saved.intensity;
 			stageLanguage = saved.language;
 			stageSparks = saved.sparks;
@@ -54,10 +61,39 @@
 				if (!response.ok) errorMessage = response.status === 410 ? '分享已过期或被撤销。' : '未能更新有效期，播放时将重新检查。';
 			})
 			.catch(() => { errorMessage = '网络暂不可用，请检查连接后重试。'; });
-		return () => closeSession();
+		canFullscreen = document.fullscreenEnabled;
+		const syncFullscreen = () => { fullscreen = document.fullscreenElement === shell; };
+		document.addEventListener('fullscreenchange', syncFullscreen);
+		return () => document.removeEventListener('fullscreenchange', syncFullscreen);
 	});
 
 	onDestroy(() => { closeSession(); spectrum?.destroy(); });
+
+	function revealControls(event?: PointerEvent) {
+		clearTimeout(hideTimer);
+		controlsHidden = false;
+		// 暂停时保留播放入口，按住进度条期间也要一直能看到当前位置。
+		if (displayMode === 'stage' && playing && !settingsOpen && !event?.buttons) {
+			hideTimer = setTimeout(() => {
+				// 键盘正操作控件时，播放条和为它让位的字幕必须保持同一个可见状态。
+				controlsHidden = !shell?.querySelector(':is(.stage-toolbar, .identity) :focus-visible');
+			}, 3000);
+		}
+	}
+
+	$effect(() => {
+		revealControls();
+		return () => clearTimeout(hideTimer);
+	});
+
+	async function toggleFullscreen() {
+		try {
+			if (document.fullscreenElement === shell) await document.exitFullscreen();
+			else await shell.requestFullscreen();
+		} catch {
+			errorMessage = document.fullscreenElement === shell ? '无法退出全屏，请使用浏览器的退出操作。' : '浏览器未能进入全屏。';
+		}
+	}
 
 	$effect(() => {
 		if (!preferencesLoaded) return;
@@ -175,17 +211,28 @@
 	}
 
 	function updateTime() {
-		if (audio) currentTimeMs = audio.currentTime * 1000;
+		if (audio && pendingSeekMs === undefined) currentTimeMs = audio.currentTime * 1000;
 	}
 
 	function updateDuration() {
 		if (audio && Number.isFinite(audio.duration) && audio.duration > 0) {
 			durationMs = audio.duration * 1000;
+			if (pendingSeekMs !== undefined) seekTo(pendingSeekMs);
 		}
 	}
 
-	function seek(event: Event) {
-		if (audio) audio.currentTime = Number((event.currentTarget as HTMLInputElement).value) / 1000;
+	function seekTo(milliseconds: number) {
+		if (!Number.isFinite(milliseconds)) return;
+		// 片段歌词已由服务端换算成片内时间，和进度条一样按当前音频的边界定位。
+		currentTimeMs = Math.max(0, Math.min(milliseconds, durationMs));
+		if (audioUrl && audio && audio.readyState >= audio.HAVE_METADATA) {
+			pendingSeekMs = undefined;
+			audio.currentTime = currentTimeMs / 1000;
+		} else {
+			// 初次播放才有音源，保留最后一次选的歌词，直到新音源载入。
+			pendingSeekMs = currentTimeMs;
+			if (audio && !audio.hasAttribute('src')) audio.currentTime = currentTimeMs / 1000;
+		}
 	}
 
 	function setVolume(event: Event) {
@@ -199,7 +246,11 @@
 	}
 </script>
 
-<div class="player-shell" class:stage-mode={displayMode === 'stage'} data-theme={share.template}>
+<svelte:window onpointermove={revealControls} onpointerdown={revealControls} onpointerup={revealControls}
+	onpointercancel={revealControls} onkeydown={() => revealControls()} onfocusin={() => revealControls()} />
+
+<div bind:this={shell} class="player-shell" class:stage-mode={displayMode === 'stage'}
+	class:controls-hidden={chromeHidden} data-theme={share.template}>
 	<div
 		class="ambient"
 		style:background-image={share.coverUrl ? `url("${share.coverUrl}")` : undefined}
@@ -211,30 +262,26 @@
 			<button type="button" aria-pressed={displayMode === 'stage'} onclick={() => (displayMode = 'stage')}>律动</button>
 		</nav>
 		{#if displayMode === 'stage'}
-			<div class="stage-settings" aria-label="律动设置">
-				<select aria-label="律动效果" bind:value={stageStyle}>
-					{#each stageStyles as option}<option value={option.value}>{option.label}</option>{/each}
-				</select>
-				<select aria-label="动效强度" bind:value={stageIntensity}>
-					{#each stageIntensities as option}<option value={option.value}>{option.label}</option>{/each}
-				</select>
-				<select aria-label="律动语言" bind:value={stageLanguage}>
-					{#each stageLanguages as option}<option value={option.value}>{option.label}</option>{/each}
-				</select>
-				<button type="button" class="setting-toggle" aria-label="火花" aria-pressed={stageSparks} onclick={() => (stageSparks = !stageSparks)}>火花</button>
-				{#if share.hotComments?.length}
-					<button type="button" class="setting-toggle" aria-label="间奏热评" aria-pressed={stageHotComments} onclick={() => (stageHotComments = !stageHotComments)}>热评</button>
-				{/if}
-			</div>
+			<StageSettings bind:style={stageStyle} bind:intensity={stageIntensity} bind:language={stageLanguage}
+				bind:sparks={stageSparks} bind:hotComments={stageHotComments} bind:open={settingsOpen}
+				{sparksAvailable} hasHotComments={Boolean(share.hotComments?.length)} />
 			<div class="stage-source">
 				<span>{share.mode === 'clip' ? '歌词片段' : '整首分享'}</span>
 				{#if share.sourceUrl}<a href={share.sourceUrl} target="_blank" rel="noreferrer">原曲</a>{/if}
 			</div>
 		{/if}
+		{#if canFullscreen && (displayMode === 'stage' || fullscreen)}
+			<button type="button" class="fullscreen-button" aria-label={fullscreen ? '退出全屏' : '全屏'}
+				title={fullscreen ? '退出全屏' : '全屏'} onclick={toggleFullscreen}>
+				<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<path d={fullscreen ? 'M3 9h6V3m6 0v6h6M3 15h6v6m6 0v-6h6' : 'M9 3H3v6m12-6h6v6M3 15v6h6m6 0h6v-6'} />
+				</svg>
+			</button>
+		{/if}
 	</header>
 
 	<main class="stage">
-		<section class="identity" aria-label="正在播放">
+		<section class="identity" aria-label="正在播放" bind:offsetHeight={chromeHeight}>
 			<div class="cover-frame">
 				{#if share.coverUrl}
 					<img src={share.coverUrl} alt={`${share.title}的封面`} />
@@ -270,7 +317,7 @@
 						step="10"
 						value={currentTimeMs}
 						style:--fill={`${durationMs > 0 ? Math.min(100, currentTimeMs / durationMs * 100) : 0}%`}
-						oninput={seek}
+						oninput={(event) => seekTo(event.currentTarget.valueAsNumber)}
 					/>
 					<div class="time-row">
 						<span>{formatTime(currentTimeMs)}</span>
@@ -326,10 +373,11 @@
 
 		{#if displayMode === 'stage'}
 			<section class="rhythm-stage" aria-label="律动">
-				<Stage lyrics={share.lyrics} {currentTimeMs} {durationMs} {playing} {audio}
+				<SharedStage share={share} lyrics={share.lyrics} {currentTimeMs} {durationMs} {playing} {audio}
 					coverUrl={share.coverUrl} title={share.title} style={stageStyle} intensity={stageIntensity}
 					sparks={stageSparks} language={stageLanguage} hotComments={share.hotComments}
-					showHotComments={stageHotComments} {getLevels} />
+					showHotComments={stageHotComments} onSparksAvailable={(available) => { sparksAvailable = available; }}
+					onStageActivity={revealControls} onLyricSeek={seekTo} {chromeHidden} {chromeHeight} {getLevels} />
 			</section>
 		{:else}
 			<section class="lyrics-stage" aria-label="分享歌词">
@@ -402,13 +450,13 @@
 		box-sizing: border-box;
 	}
 
-	.display-tabs, .stage-settings, .stage-source {
+	.display-tabs, .stage-source {
 		display: flex;
 		align-items: center;
 		gap: 6px;
 	}
 
-	.display-tabs button, .setting-toggle, .stage-settings select {
+	.display-tabs button {
 		min-height: 44px;
 		border: 0;
 		border-radius: 999px;
@@ -419,15 +467,11 @@
 		cursor: pointer;
 	}
 
-	.display-tabs button[aria-pressed='true'], .setting-toggle[aria-pressed='true'] {
+	.display-tabs button[aria-pressed='true'] {
 		background: rgb(255 255 255 / 14%);
 		color: #fff;
 	}
 
-	.stage-settings select { padding-inline: 10px; color-scheme: dark; }
-	.stage-settings option { background: #17151c; color: #fff; }
-	.stage-settings select:focus-visible { outline: 2px solid rgb(255 255 255 / 85%); }
-	.stage-settings { flex-wrap: wrap; gap: 0 4px; }
 	.stage-source { margin-left: auto; gap: 14px; color: rgb(255 255 255 / 45%); font-size: 11px; }
 	.stage-source a { display: inline-flex; align-items: center; min-height: 44px; color: inherit; text-underline-offset: 4px; }
 
@@ -637,21 +681,55 @@
 		box-sizing: border-box;
 	}
 
-	.rhythm-stage { grid-row: 1; height: 100%; min-height: 0; min-width: 0; overflow: hidden; }
-	.stage-mode .stage {
-		grid-template-columns: minmax(0, 1fr);
-		grid-template-rows: minmax(0, 1fr) auto;
-		gap: 12px;
-		padding: 0 48px 24px;
-		max-width: none;
+	/* 律动占满视口，顶栏和播放条叠在舞台上，显隐不会改变歌词构图。 */
+	.player-shell.stage-mode { --edge: clamp(16px, 3vw, 48px); display: block; height: 100dvh; }
+	.stage-mode .stage, .rhythm-stage { position: absolute; inset: 0; margin: 0; padding: 0; max-width: none; }
+	.stage-mode .stage { display: block; }
+	.rhythm-stage { overflow: hidden; }
+	.stage-mode .stage-toolbar, .stage-mode .identity {
+		position: absolute;
+		inset-inline: 0;
+		z-index: 1;
+		box-sizing: border-box;
+		padding-inline: max(var(--edge), env(safe-area-inset-left)) max(var(--edge), env(safe-area-inset-right));
+		transition: opacity 180ms ease;
+	}
+	.stage-mode .stage-toolbar {
+		top: 0;
+		padding-top: max(6px, env(safe-area-inset-top));
+		padding-bottom: 12px;
+		background: linear-gradient(to bottom, rgb(5 8 12 / 82%), transparent);
 	}
 	.stage-mode .identity {
+		bottom: 0;
+		/* 渐变留白下仍看得见 Monet 歌词，只有实际播放控件需要拦截点击。 */
+		pointer-events: none;
 		display: grid;
-		grid-row: 2;
 		grid-template-columns: 44px minmax(0, 1fr) 56px minmax(120px, 208px);
 		align-items: center;
 		gap: 0 14px;
+		padding-top: 22px;
+		padding-bottom: max(12px, env(safe-area-inset-bottom));
+		background: linear-gradient(to top, rgb(5 8 12 / 90%), rgb(5 8 12 / 64%) 65%, transparent);
 	}
+	.stage-mode:not(.controls-hidden) .identity :is(input, button, .volume-control) { pointer-events: auto; }
+	.controls-hidden .stage-toolbar, .controls-hidden .identity {
+		opacity: 0;
+		pointer-events: none;
+	}
+	.stage-mode .display-tabs button { color: rgb(255 255 255 / 85%); }
+	.fullscreen-button {
+		display: grid;
+		place-items: center;
+		width: 44px;
+		height: 44px;
+		border: 0;
+		border-radius: 50%;
+		background: transparent;
+		color: white;
+		cursor: pointer;
+	}
+	.fullscreen-button:hover { background: rgb(255 255 255 / 14%); }
 	.stage-mode .controls { display: contents; }
 	.stage-mode .timeline { grid-row: 1; grid-column: 1 / -1; }
 	.stage-mode .time-row { margin-top: -10px; margin-bottom: 8px; }
@@ -699,9 +777,6 @@
 
 	@media (max-width: 760px) {
 		.stage-toolbar { padding: max(4px, env(safe-area-inset-top)) 20px 4px; gap: 0 8px; }
-		.stage-settings { order: 3; width: 100%; gap: 0 2px; }
-		.stage-settings select { padding-inline: 8px; }
-		.stage-settings .setting-toggle { padding-inline: 10px; }
 		.stage-source { font-size: 10px; }
 		.stage {
 			grid-template-columns: minmax(0, 1fr);
@@ -752,7 +827,6 @@
 		.volume-control { justify-self: end; margin: 0; }
 		.error { grid-column: 1 / -1; margin: 4px 0; }
 		.lyrics-stage { padding-top: 0; }
-		.stage-mode .stage { padding: 0 20px max(16px, env(safe-area-inset-bottom)); gap: 6px; }
 		.stage-mode .identity { grid-template-columns: 44px minmax(0, 1fr) 56px; gap: 0 12px; }
 		.stage-mode .volume-control { grid-row: 3; grid-column: 2 / -1; width: min(208px, 100%); }
 		.stage-mode .error { grid-row: 4; }
@@ -761,6 +835,6 @@
 
 	@media (prefers-reduced-motion: reduce) {
 		.ambient { animation: none; }
-		.play-button { transition: none; }
+		.play-button, .stage-mode .stage-toolbar, .stage-mode .identity { transition: none; }
 	}
 </style>

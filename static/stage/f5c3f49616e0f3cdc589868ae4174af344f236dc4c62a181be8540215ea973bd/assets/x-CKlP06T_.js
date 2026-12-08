@@ -1,0 +1,1 @@
+import{n as e,t}from"./x-7J_8YFer.js";export{e as __iconData,t as default};

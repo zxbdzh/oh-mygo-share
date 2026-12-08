@@ -1,0 +1,1 @@
+import{n as e,t}from"./wand-sparkles-LnO29cl2.js";export{e as __iconData,t as default};

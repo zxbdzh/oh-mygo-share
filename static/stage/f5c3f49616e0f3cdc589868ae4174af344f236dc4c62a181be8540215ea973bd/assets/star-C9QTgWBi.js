@@ -1,0 +1,1 @@
+import{n as e,t}from"./star-mNei5Rd_.js";export{e as __iconData,t as default};

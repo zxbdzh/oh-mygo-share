@@ -42,7 +42,27 @@ export type ShareLyric = {
 	stageEndMs?: number;
 };
 
-export type ShareMetadata = {
+export type ShareStagePalette = {
+	background: string;
+	primary: string;
+	secondary: string;
+	accent: string;
+};
+
+export type ShareStageTheme = {
+	light: ShareStagePalette;
+	dark: ShareStagePalette;
+	wordColors?: Array<{ word: string; color: string }>;
+	lyricsIcons?: string[];
+};
+
+export type ShareStageSnapshot = {
+	stageStyle?: string;
+	stageAppearance?: 'light' | 'dark';
+	stageTheme?: ShareStageTheme;
+};
+
+export type ShareMetadata = ShareStageSnapshot & {
 	token: string;
 	title: string;
 	artists: string;

@@ -1,0 +1,1 @@
+import{n as e,t}from"./frame-Cq76HO2T.js";export{e as __iconData,t as default};

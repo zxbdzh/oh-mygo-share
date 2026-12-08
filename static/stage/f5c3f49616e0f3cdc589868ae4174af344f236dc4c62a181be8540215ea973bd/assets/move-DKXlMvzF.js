@@ -1,0 +1,1 @@
+import{n as e,t}from"./move-Bjq2aeXc.js";export{e as __iconData,t as default};

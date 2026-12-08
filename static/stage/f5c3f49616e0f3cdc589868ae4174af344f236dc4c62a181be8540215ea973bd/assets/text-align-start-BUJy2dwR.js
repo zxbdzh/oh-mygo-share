@@ -1,0 +1,1 @@
+import{n as e,t}from"./text-align-start-DSXGD0OI.js";export{e as __iconData,t as default};
