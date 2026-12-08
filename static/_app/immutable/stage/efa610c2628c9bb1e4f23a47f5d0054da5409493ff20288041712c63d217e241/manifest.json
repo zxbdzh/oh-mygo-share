@@ -1,0 +1,27 @@
+{
+  "sha256": "efa610c2628c9bb1e4f23a47f5d0054da5409493ff20288041712c63d217e241",
+  "archiveBytes": 13633089,
+  "unpackedBytes": 24500974,
+  "styles": [
+    "",
+    "partita",
+    "cadenza",
+    "fume",
+    "still",
+    "cappella",
+    "claddagh",
+    "pendolo",
+    "monet",
+    "diorama",
+    "sonnet",
+    "tempera",
+    "lumiere",
+    "hanabi",
+    "nebbia",
+    "metaphor",
+    "machi"
+  ],
+  "entrypoints": [
+    "mygo/index.html"
+  ]
+}

@@ -18,7 +18,8 @@ const desktopStyles = [...stylesBlock.matchAll(/\{\s*"([^"]*)"\s*,/g)].map((matc
 if (new Set(desktopStyles).size !== desktopStyles.length || !desktopStyles.includes('classic')) throw new Error('Invalid desktop style IDs');
 const styles = desktopStyles.map((id) => id === 'classic' ? '' : id);
 const hash = createHash('sha256').update(archive).digest('hex');
-const root = join(repo, 'static', 'stage', hash);
+// 放进 _app/immutable 才会被 adapter-node 标成一年 immutable；目录名本身就是内容哈希。
+const root = join(repo, 'static', '_app', 'immutable', 'stage', hash);
 const parent = dirname(root);
 const manifestPath = join(root, 'manifest.json');
 const sharedStylesPath = join(repo, 'src/lib/shared-stage-styles.ts');
@@ -86,7 +87,7 @@ if (existingManifest !== undefined) {
 		throw error;
 	}
 }
-await writeFile(sharedStylesPath, `export const SHARED_STAGE_STYLES = ${JSON.stringify(styles)} as const;\nexport const SHARED_STAGE_URL = '/stage/${hash}/mygo/index.html';\n`);
+await writeFile(sharedStylesPath, `export const SHARED_STAGE_STYLES = ${JSON.stringify(styles)} as const;\nexport const SHARED_STAGE_URL = '/_app/immutable/stage/${hash}/mygo/index.html';\n`);
 
 function stagePath(directory, name) {
 	const target = resolve(directory, name);

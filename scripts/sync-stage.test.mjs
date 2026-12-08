@@ -10,8 +10,8 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const temp = await mkdtemp(join(tmpdir(), 'share-stage-sync-'));
 try {
-	const archive = join(root, '..', 'mygo-music-stage-share', 'internal', 'stageweb', 'stage.zip');
-	const desktop = join(root, '..', 'mygo-music-stage-share');
+	const archive = join(root, '..', 'mygo-music', 'internal', 'stageweb', 'stage.zip');
+	const desktop = join(root, '..', 'mygo-music');
 	// 同步目标由脚本位置决定，复制脚本才能隔离测试的输出。
 	await mkdir(join(temp, 'scripts'));
 	await mkdir(join(temp, 'src/lib'), { recursive: true });
@@ -22,7 +22,7 @@ try {
 	assert.equal(result.status, 0, result.stderr || result.stdout);
 	const report = JSON.parse(result.stdout);
 	const hash = createHash('sha256').update(await readFile(archive)).digest('hex');
-	assert.equal(report.directory, join(temp, 'static/stage', hash));
+	assert.equal(report.directory, join(temp, 'static/_app/immutable/stage', hash));
 	const manifest = JSON.parse(await readFile(join(report.directory, 'manifest.json'), 'utf8'));
 	assert.equal(manifest.sha256, hash);
 	assert.ok(manifest.styles.includes(''));
