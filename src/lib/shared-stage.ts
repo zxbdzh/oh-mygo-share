@@ -1,5 +1,5 @@
 import { spreadWords, type StageIntensity, type StageLanguage } from './stage';
-import type { ShareLyric, ShareMetadata, ShareStageTheme } from './types';
+import type { ShareLyric, ShareMetadata, ShareStageTheme, ShareStageTuning } from './types';
 
 type DesktopLine = {
 	fullText: string;
@@ -29,6 +29,8 @@ type DesktopScene = {
 	fontScale: number;
 	loading: boolean;
 	lines: DesktopLine[];
+	tuning?: ShareStageTuning;
+	bgTuning?: ShareStageTuning;
 };
 type DesktopClock = { epoch: number; pos: number; media: number; rate: number; playing: boolean; levels?: number[] };
 
@@ -118,7 +120,8 @@ export function desktopScene(share: ShareMetadata, lyrics: ShareLyric[], options
 		epoch: 0,
 		seed: share.token,
 		mode: share.stageStyle === '' ? 'classic' : share.stageStyle ?? 'classic',
-		bg: 'latent',
+		// 背景跟着创作者的选择走；没有就沿用桌面默认的 latent。
+		bg: share.stageBg ?? 'latent',
 		url: '',
 		lang: 'zh-CN',
 		cover: share.coverUrl ?? '',
@@ -134,7 +137,10 @@ export function desktopScene(share: ShareMetadata, lyrics: ShareLyric[], options
 		controls: !options.chromeHidden,
 		fontScale: 1,
 		loading: false,
-		lines: desktopLyrics(lyrics, options.language)
+		lines: desktopLyrics(lyrics, options.language),
+		// 参数原样交给舞台：它自己按样式默认值补齐缺字段，服务端已守住形状。
+		...(share.stageTuning ? { tuning: share.stageTuning } : {}),
+		...(share.stageBgTuning ? { bgTuning: share.stageBgTuning } : {})
 	};
 }
 

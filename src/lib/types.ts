@@ -56,10 +56,17 @@ export type ShareStageTheme = {
 	lyricsIcons?: string[];
 };
 
+// 样式参数由舞台自己定义，服务端只认形状不认字段名；值限定在可序列化的标量。
+export type ShareStageTuningValue = string | number | boolean | null | ShareStageTuning;
+export type ShareStageTuning = { [key: string]: ShareStageTuningValue };
+
 export type ShareStageSnapshot = {
 	stageStyle?: string;
 	stageAppearance?: 'light' | 'dark';
 	stageTheme?: ShareStageTheme;
+	stageBg?: string;
+	stageTuning?: ShareStageTuning;
+	stageBgTuning?: ShareStageTuning;
 };
 
 export type ShareMetadata = ShareStageSnapshot & {

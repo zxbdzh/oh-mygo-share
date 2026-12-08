@@ -79,7 +79,8 @@ describe('share management HTTP API', () => {
 		const light = { background: '#eeeedd', primary: '#222222', secondary: '#334455', accent: '#AA4321' };
 		const dark = { background: '#152333', primary: '#fff5da', secondary: '#a4c3d4', accent: '#f8ba62' };
 		const stageTheme = { light, dark, wordColors: [{ word: 'Blue', color: '#3399ff' }], lyricsIcons: ['Moon'] };
-		const stage = { stageStyle: '', stageAppearance: 'light', stageTheme };
+		const stage = { stageStyle: '', stageAppearance: 'light', stageTheme,
+			stageBg: 'monet', stageTuning: { cameraSpeed: 1.2, portrait: { offsetX: -0.2, mirror: false } }, stageBgTuning: { blur: 8 } };
 		const snapshot = { ...metadata, defaultView: 'stage', ...stage };
 		const created = await create('stage-snapshot', snapshot);
 		expect(created.status).toBe(201);
@@ -108,6 +109,24 @@ describe('share management HTTP API', () => {
 			expect(response.status).toBe(201);
 			const stored = (await response.json()).metadata;
 			for (const key of Object.keys(stage)) expect(stored).not.toHaveProperty(key);
+		}
+		// 背景和参数是独立字段：坏掉只丢自己，其余舞台字段照常留下。
+		const invalidLook: Array<[Record<string, unknown>, string]> = [
+			// 嵌入网页背景是上传者的私人地址，不是可分享的背景类型。
+			[{ stageBg: 'url' }, 'stageBg'],
+			[{ stageBg: 'unknown' }, 'stageBg'],
+			// 参数只认对象和标量：非对象、数组、超过三层、过长的键都让整份参数作废。
+			[{ stageTuning: 'nope' }, 'stageTuning'],
+			[{ stageTuning: { list: [1, 2] } }, 'stageTuning'],
+			[{ stageTuning: { deep: { a: { b: { c: 1 } } } } }, 'stageTuning'],
+			[{ stageTuning: { ['x'.repeat(65)]: 1 } }, 'stageTuning']
+		];
+		for (const [index, [patch, dropped]] of invalidLook.entries()) {
+			const response = await create(`stage-look-invalid-${index}`, { ...snapshot, ...patch });
+			expect(response.status).toBe(201);
+			const stored = (await response.json()).metadata;
+			expect(stored).not.toHaveProperty(dropped);
+			expect(stored).toMatchObject({ stageStyle: '', stageAppearance: 'light' });
 		}
 	});
 

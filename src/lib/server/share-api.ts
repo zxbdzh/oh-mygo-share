@@ -6,12 +6,14 @@ import { dirname, join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { processMediaFile } from './media-processor';
-import type { ShareHotComment, ShareLyricWord, ShareStagePalette, ShareStageSnapshot, ShareStageTheme, ShareTemplate } from '../types';
+import type { ShareHotComment, ShareLyricWord, ShareStagePalette, ShareStageSnapshot, ShareStageTheme, ShareStageTuning, ShareTemplate } from '../types';
 import { SHARE_TEMPLATES } from '../types';
 import { SHARED_STAGE_STYLES } from '../shared-stage-styles';
 
 const templates = new Set<string>(SHARE_TEMPLATES);
 const stageStyles = new Set<string>(SHARED_STAGE_STYLES);
+// 与桌面舞台的背景清单一致；url 只用于本机嵌入网页，不进分享。
+const stageBackgrounds = new Set(['latent', 'common', 'monet', 'nomand', 'sora']);
 // 与桌面 ai.StageTheme 的本地图标白名单一致，不能使用外部素材地址。
 const stageIcons = new Set('Sun Moon Star Cloud Waves Music Heart Flower Snowflake Flame Wind Sparkles Umbrella Feather Leaf Rainbow'.split(' '));
 const maxMetadataBytes = 1024 * 1024;
@@ -1315,16 +1317,49 @@ function parseMetadata(value: unknown): { ok: true; value: ShareMetadata } | { o
 
 // 舞台是可选快照；任何字段无效都丢弃整块，保留分享并由播放器做封面取色。
 function parseStageSnapshot(value: Record<string, unknown>): ShareStageSnapshot {
-	const { stageStyle, stageAppearance, stageTheme } = value;
+	const { stageStyle, stageAppearance, stageTheme, stageBg, stageTuning, stageBgTuning } = value;
 	if (stageStyle !== undefined && (typeof stageStyle !== 'string' || !stageStyles.has(stageStyle))) return {};
 	if (stageAppearance !== undefined && stageAppearance !== 'light' && stageAppearance !== 'dark') return {};
 	const theme = stageTheme === undefined ? undefined : parseStageTheme(stageTheme);
 	if (theme === null) return {};
+	// 嵌入网页背景是上传者的私人地址，分享端已经降级过，这里再挡一次。
+	const bg = typeof stageBg === 'string' && stageBackgrounds.has(stageBg) && stageBg !== 'url' ? stageBg : undefined;
+	const tuning = stageTuning === undefined ? undefined : parseStageTuning(stageTuning);
+	const bgTuning = stageBgTuning === undefined ? undefined : parseStageTuning(stageBgTuning);
 	return {
 		...(stageStyle === undefined ? {} : { stageStyle }),
 		...(stageAppearance === undefined ? {} : { stageAppearance }),
-		...(theme === undefined ? {} : { stageTheme: theme })
+		...(theme === undefined ? {} : { stageTheme: theme }),
+		...(bg === undefined ? {} : { stageBg: bg }),
+		...(tuning === undefined ? {} : { stageTuning: tuning }),
+		...(bgTuning === undefined ? {} : { stageBgTuning: bgTuning })
 	};
+}
+
+// 样式参数的结构属于舞台包，服务端不认字段名，只守住体量、层数和值类型：
+// 舞台对缺字段有默认值、对多余字段直接忽略，所以这里丢掉违规项比丢掉整套参数更划算。
+function parseStageTuning(value: unknown): ShareStageTuning | undefined {
+	if (!isRecord(value)) return undefined;
+	const tuning = pruneStageTuning(value, 1);
+	if (!tuning || !Object.keys(tuning).length) return undefined;
+	return JSON.stringify(tuning).length > 16 * 1024 ? undefined : tuning;
+}
+
+function pruneStageTuning(value: Record<string, unknown>, depth: number): ShareStageTuning | undefined {
+	if (depth > 3 || Object.keys(value).length > 64) return undefined;
+	const tuning: ShareStageTuning = {};
+	for (const [key, item] of Object.entries(value)) {
+		if (!key || key.length > 64) continue;
+		if (item === null || typeof item === 'boolean') tuning[key] = item;
+		else if (typeof item === 'number') { if (Number.isFinite(item)) tuning[key] = item; }
+		else if (typeof item === 'string') tuning[key] = item.slice(0, 200);
+		else if (isRecord(item)) {
+			const nested = pruneStageTuning(item, depth + 1);
+			if (nested) tuning[key] = nested;
+		}
+		// 数组、函数和其余类型一律丢弃：舞台参数里没有它们的合法用途。
+	}
+	return Object.keys(tuning).length ? tuning : undefined;
 }
 
 function parseStageTheme(value: unknown): ShareStageTheme | null {

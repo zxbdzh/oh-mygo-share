@@ -20,6 +20,15 @@ describe('desktop shared stage bridge', () => {
 		expect(desktopScene(share, [], { chromeHidden: true }).controls).toBe(false);
 	});
 
+	// 舞台外观跟着作品走：背景和参数原样交给舞台，缺省时退回桌面默认。
+	it('carries the shared background and stage tuning into the scene', () => {
+		const tuning = { cameraSpeed: 1.2, portrait: { mirror: false } };
+		const look = { ...share, stageBg: 'monet', stageTuning: tuning, stageBgTuning: { blur: 8 } };
+		expect(desktopScene(look, [])).toMatchObject({ bg: 'monet', tuning, bgTuning: { blur: 8 } });
+		expect(desktopScene(share, [])).not.toHaveProperty('tuning');
+		expect(desktopScene(share, []).bg).toBe('latent');
+	});
+
 	it('uses seconds and desktop stage line timing fields', () => {
 		expect(desktopLyrics([{ text: '你好', translation: 'Hello', atMs: 1000, endMs: 2400, stageEndMs: 2200,
 			words: [{ text: '你', startMs: 1000, endMs: 1400 }] }], 'bilingual')).toEqual([{
