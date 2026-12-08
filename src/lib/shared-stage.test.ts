@@ -14,6 +14,12 @@ describe('desktop shared stage bridge', () => {
 		expect(desktopScene({ ...share, stageStyle: 'partita' }, []).mode).toBe('partita');
 	});
 
+	// 舞台靠 controls 自己给字幕让位，播放条隐显必须跟着分享页走。
+	it('tells the stage whether the share player chrome is visible', () => {
+		expect(desktopScene(share, []).controls).toBe(true);
+		expect(desktopScene(share, [], { chromeHidden: true }).controls).toBe(false);
+	});
+
 	it('uses seconds and desktop stage line timing fields', () => {
 		expect(desktopLyrics([{ text: '你好', translation: 'Hello', atMs: 1000, endMs: 2400, stageEndMs: 2200,
 			words: [{ text: '你', startMs: 1000, endMs: 1400 }] }], 'bilingual')).toEqual([{

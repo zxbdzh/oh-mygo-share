@@ -12,19 +12,19 @@
 		onSparksAvailable: (available: boolean) => void;
 		onStageActivity: (event?: PointerEvent) => void;
 		onLyricSeek: (milliseconds: number) => void;
+		onTogglePlay: () => void;
+		onExitFullscreen: () => void;
 		chromeHidden: boolean;
-		chromeHeight: number;
 	};
-	type StageWindow = Window & { ohStage?: {
-		update: (scene: unknown, clock: unknown) => void;
-		setPlayerChrome: (hidden: boolean, height: number) => void;
-	} };
+	type StageWindow = Window & { ohStage?: { update: (scene: unknown, clock: unknown) => void } };
 	let props: Props = $props();
 	let failed = $state(false);
 	let frame = $state<HTMLIFrameElement | null>(null);
 	let frameDocument = $state<Document | null>(null);
 	let epoch = 0;
 	let lastScene: ReturnType<typeof desktopScene> | undefined;
+	let lastPushedPosition = -1;
+	let lastPushedPlaying: boolean | undefined;
 	let sampledCover: string | undefined;
 	let sampledTint = $state<string | undefined>(undefined);
 	let reduced = $state(false);
@@ -34,7 +34,8 @@
 	const useFolia = $derived(!failed && SHARED_STAGE_STYLES.some((id) => id === style));
 	const fallbackStyle = $derived(stageStyles.find((option) => option.value === style)?.value ?? 'flow');
 	const scene = $derived(desktopScene({ ...share, stageStyle: style }, props.lyrics, {
-		intensity: props.intensity, language: props.language, reduced, sampledTint
+		intensity: props.intensity, language: props.language, reduced, sampledTint,
+		chromeHidden: props.chromeHidden
 	}));
 	const timedLyrics = $derived(prepareStageLyrics(props.lyrics, props.language));
 	const comment = $derived(useFolia && props.showHotComments && props.hotComments?.length
@@ -92,6 +93,10 @@
 				if (changed) { lastScene = next; epoch++; }
 				// Folia 在两次校时之间自己计时，播放中重发上次 timeupdate 的位置会把歌词拉回。
 				const position = playing && audio ? audio.currentTime * 1000 : currentTime;
+				// 暂停且位置没动时重推同一份时钟没有意义，Folia 自己也会停帧。
+				if (!changed && playing === lastPushedPlaying && position === lastPushedPosition) return;
+				lastPushedPlaying = playing;
+				lastPushedPosition = position;
 				const levels = playing && !reduced ? props.getLevels() : null;
 				stage.ohStage.update(changed ? { ...next, epoch } : null, { ...desktopClock(position, playing, levels), epoch });
 			} catch {
@@ -104,12 +109,6 @@
 	});
 
 	$effect(() => {
-		if (!frameDocument || !useFolia || !props.chromeHeight) return;
-		// 显隐或高度改变只调整字幕，不更换场景，以免重做分词或重置构图。
-		(frameDocument.defaultView as StageWindow | null)?.ohStage?.setPlayerChrome(props.chromeHidden, props.chromeHeight);
-	});
-
-	$effect(() => {
 		if (!useFolia || !frameDocument) return;
 		// iframe 内的指针与键盘事件不会冒泡到分享页，仍要能从舞台唤回播放器。
 		const listeners = new AbortController();
@@ -117,7 +116,13 @@
 		for (const event of ['pointermove', 'pointerdown', 'pointerup', 'pointercancel'] as const) {
 			frameDocument.addEventListener(event, props.onStageActivity, options);
 		}
-		frameDocument.addEventListener('keydown', () => props.onStageActivity(), options);
+		frameDocument.addEventListener('keydown', (event) => {
+			props.onStageActivity();
+			// 舞台脚本会 preventDefault 掉这些键，web 模式下没有后续处理，这里补回播放器行为。
+			if (event.key === ' ' || event.code === 'Space') { event.preventDefault(); props.onTogglePlay(); }
+			else if (event.key === 'Escape') props.onExitFullscreen();
+			// 需要 preventDefault，因此这条不能用上面 passive 的那组选项。
+		}, { capture: true, signal: listeners.signal });
 		frameDocument.addEventListener('oh-stage-seek', (event) => {
 			const seconds = (event as CustomEvent<unknown>).detail;
 			if (typeof seconds === 'number' && Number.isFinite(seconds)) props.onLyricSeek(seconds * 1000);
@@ -188,7 +193,13 @@
 		{/if}
 	</div>
 {:else}
-	<Stage {...props} style={fallbackStyle} />
+	<div class="stage-fallback">
+		<Stage {...props} style={fallbackStyle} />
+		<!-- 舞台挂了只剩简版画布，得让听众知道不是页面坏了。 -->
+		{#if failed}
+			<p class="fallback-note" role="status">桌面舞台加载失败，已切换为简版歌词</p>
+		{/if}
+	</div>
 {/if}
 
 <style>
@@ -224,6 +235,20 @@
 	.placeholder-copy span { font-size: clamp(13px, 1.5vw, 17px); opacity: .72; }
 	iframe, .hot-comment { grid-area: 1 / 1; }
 	iframe { display: block; width: 100%; height: 100%; border: 0; }
+	.stage-fallback { position: relative; width: 100%; height: 100%; }
+	.fallback-note {
+		position: absolute;
+		left: 50%;
+		bottom: 16px;
+		margin: 0;
+		padding: 6px 14px;
+		transform: translateX(-50%);
+		border-radius: 999px;
+		background: rgb(0 0 0 / .55);
+		color: #fff;
+		font-size: 12px;
+		white-space: nowrap;
+	}
 	iframe.covered { visibility: hidden; }
 	.hot-comment { place-self: center; width: min(760px, 80%); max-height: 100%; margin: 0; overflow: auto; overflow-wrap: anywhere; }
 	.hot-comment small, figcaption { color: var(--secondary); font-size: 13px; }

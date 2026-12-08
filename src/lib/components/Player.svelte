@@ -18,7 +18,6 @@
 	let fullscreen = $state(false);
 	let controlsHidden = $state(false);
 	let settingsOpen = $state(false);
-	let chromeHeight = $state(0);
 	let hideTimer: ReturnType<typeof setTimeout> | undefined;
 	let audio = $state<HTMLAudioElement | null>(null);
 	let sessionId = $state<string | null>(null);
@@ -277,7 +276,7 @@
 	</header>
 
 	<main class="stage">
-		<section class="identity" aria-label="正在播放" bind:offsetHeight={chromeHeight}>
+		<section class="identity" aria-label="正在播放">
 			<div class="cover-frame">
 				{#if share.coverUrl}
 					<img src={share.coverUrl} alt={`${share.title}的封面`} />
@@ -372,7 +371,9 @@
 				coverUrl={share.coverUrl} title={share.title} style={stageStyle} intensity={stageIntensity}
 				sparks={stageSparks} language={stageLanguage} hotComments={share.hotComments}
 				showHotComments={stageHotComments} onSparksAvailable={(available) => { sparksAvailable = available; }}
-				onStageActivity={revealControls} onLyricSeek={seekTo} {chromeHidden} {chromeHeight} {getLevels} />
+				onStageActivity={revealControls} onLyricSeek={seekTo} onTogglePlay={togglePlayback}
+				onExitFullscreen={() => { if (fullscreen) void toggleFullscreen(); }}
+				{chromeHidden} {getLevels} />
 		</section>
 	</main>
 

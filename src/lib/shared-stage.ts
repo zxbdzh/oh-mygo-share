@@ -25,6 +25,7 @@ type DesktopScene = {
 	theme: ReturnType<typeof fallbackStageTheme>;
 	light: boolean;
 	subtitle: boolean;
+	controls: boolean;
 	fontScale: number;
 	loading: boolean;
 	lines: DesktopLine[];
@@ -112,7 +113,7 @@ export function desktopLyrics(lyrics: ShareLyric[], language: StageLanguage = 'b
 	});
 }
 
-export function desktopScene(share: ShareMetadata, lyrics: ShareLyric[], options: { intensity?: StageIntensity; language?: StageLanguage; reduced?: boolean; sampledTint?: string } = {}): DesktopScene {
+export function desktopScene(share: ShareMetadata, lyrics: ShareLyric[], options: { intensity?: StageIntensity; language?: StageLanguage; reduced?: boolean; sampledTint?: string; chromeHidden?: boolean } = {}): DesktopScene {
 	return {
 		epoch: 0,
 		seed: share.token,
@@ -129,6 +130,8 @@ export function desktopScene(share: ShareMetadata, lyrics: ShareLyric[], options
 		theme: desktopTheme(share.stageTheme, share.stageAppearance, options.intensity) ?? fallbackStageTheme(share.stageAppearance, options.sampledTint, options.intensity),
 		light: share.stageAppearance === 'light',
 		subtitle: true,
+		// 新版舞台用 scene.controls 表示是否显示播放条，取代了旧的 setPlayerChrome。
+		controls: !options.chromeHidden,
 		fontScale: 1,
 		loading: false,
 		lines: desktopLyrics(lyrics, options.language)
