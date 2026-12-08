@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { onDestroy, onMount, untrack } from 'svelte';
-	import Lyrics from './Lyrics.svelte';
 	import SharedStage from './SharedStage.svelte';
 	import StageSettings from './StageSettings.svelte';
 	import { SHARED_STAGE_STYLES } from '../shared-stage-styles';
@@ -31,9 +30,12 @@
 	let volume = $state(0.85);
 	let busy = $state(false);
 	let errorMessage = $state('');
-	// 只用分享快照初始化，之后由收听者自由切换。
-	let displayMode = $state<'lyrics' | 'stage'>(untrack(() => share.defaultView ?? 'lyrics'));
-	let stageStyle = $state<string>(untrack(() => SHARED_STAGE_STYLES.some((id) => id === share.stageStyle) ? share.stageStyle! : ''));
+	// 分享页只用律动舞台一种视图，分享快照里的视图偏好不再生效。
+	// 样式默认莫奈；空串在样式列表里代表经典 Flow，与「未指定」同值，因此显式排除。
+	let stageStyle = $state<string>(untrack(() => {
+		const style = share.stageStyle;
+		return style && SHARED_STAGE_STYLES.some((id) => id === style) ? style : 'monet';
+	}));
 	let stageIntensity = $state<StageIntensity>('standard');
 	let stageLanguage = $state<StageLanguage>('bilingual');
 	let stageSparks = $state(false);
@@ -43,7 +45,7 @@
 	let spectrum: ReturnType<typeof createAudioSpectrum> | undefined;
 	const getLevels = () => spectrum?.levels() ?? null;
 	let activityInterval: ReturnType<typeof setInterval> | undefined;
-	const chromeHidden = $derived(displayMode === 'stage' && controlsHidden && !settingsOpen && !errorMessage);
+	const chromeHidden = $derived(controlsHidden && !settingsOpen && !errorMessage);
 
 	onMount(() => {
 		try {
@@ -73,7 +75,7 @@
 		clearTimeout(hideTimer);
 		controlsHidden = false;
 		// 暂停时保留播放入口，按住进度条期间也要一直能看到当前位置。
-		if (displayMode === 'stage' && playing && !settingsOpen && !event?.buttons) {
+		if (playing && !settingsOpen && !event?.buttons) {
 			hideTimer = setTimeout(() => {
 				// 键盘正操作控件时，播放条和为它让位的字幕必须保持同一个可见状态。
 				controlsHidden = !shell?.querySelector(':is(.stage-toolbar, .identity) :focus-visible');
@@ -249,7 +251,7 @@
 <svelte:window onpointermove={revealControls} onpointerdown={revealControls} onpointerup={revealControls}
 	onpointercancel={revealControls} onkeydown={() => revealControls()} onfocusin={() => revealControls()} />
 
-<div bind:this={shell} class="player-shell" class:stage-mode={displayMode === 'stage'}
+<div bind:this={shell} class="player-shell stage-mode"
 	class:controls-hidden={chromeHidden} data-theme={share.template}>
 	<div
 		class="ambient"
@@ -257,20 +259,14 @@
 	></div>
 
 	<header class="stage-toolbar">
-		<nav class="display-tabs" aria-label="播放视图">
-			<button type="button" aria-pressed={displayMode === 'lyrics'} onclick={() => (displayMode = 'lyrics')}>歌词</button>
-			<button type="button" aria-pressed={displayMode === 'stage'} onclick={() => (displayMode = 'stage')}>律动</button>
-		</nav>
-		{#if displayMode === 'stage'}
-			<StageSettings bind:style={stageStyle} bind:intensity={stageIntensity} bind:language={stageLanguage}
-				bind:sparks={stageSparks} bind:hotComments={stageHotComments} bind:open={settingsOpen}
-				{sparksAvailable} hasHotComments={Boolean(share.hotComments?.length)} />
-			<div class="stage-source">
-				<span>{share.mode === 'clip' ? '歌词片段' : '整首分享'}</span>
-				{#if share.sourceUrl}<a href={share.sourceUrl} target="_blank" rel="noreferrer">原曲</a>{/if}
-			</div>
-		{/if}
-		{#if canFullscreen && (displayMode === 'stage' || fullscreen)}
+		<StageSettings bind:style={stageStyle} bind:intensity={stageIntensity} bind:language={stageLanguage}
+			bind:sparks={stageSparks} bind:hotComments={stageHotComments} bind:open={settingsOpen}
+			{sparksAvailable} hasHotComments={Boolean(share.hotComments?.length)} />
+		<div class="stage-source">
+			<span>{share.mode === 'clip' ? '歌词片段' : '整首分享'}</span>
+			{#if share.sourceUrl}<a href={share.sourceUrl} target="_blank" rel="noreferrer">原曲</a>{/if}
+		</div>
+		{#if canFullscreen}
 			<button type="button" class="fullscreen-button" aria-label={fullscreen ? '退出全屏' : '全屏'}
 				title={fullscreen ? '退出全屏' : '全屏'} onclick={toggleFullscreen}>
 				<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -371,19 +367,13 @@
 			</div>
 		</section>
 
-		{#if displayMode === 'stage'}
-			<section class="rhythm-stage" aria-label="律动">
-				<SharedStage share={share} lyrics={share.lyrics} {currentTimeMs} {durationMs} {playing} {audio}
-					coverUrl={share.coverUrl} title={share.title} style={stageStyle} intensity={stageIntensity}
-					sparks={stageSparks} language={stageLanguage} hotComments={share.hotComments}
-					showHotComments={stageHotComments} onSparksAvailable={(available) => { sparksAvailable = available; }}
-					onStageActivity={revealControls} onLyricSeek={seekTo} {chromeHidden} {chromeHeight} {getLevels} />
-			</section>
-		{:else}
-			<section class="lyrics-stage" aria-label="分享歌词">
-				<Lyrics lyrics={share.lyrics} {currentTimeMs} />
-			</section>
-		{/if}
+		<section class="rhythm-stage" aria-label="律动">
+			<SharedStage share={share} lyrics={share.lyrics} {currentTimeMs} {durationMs} {playing} {audio}
+				coverUrl={share.coverUrl} title={share.title} style={stageStyle} intensity={stageIntensity}
+				sparks={stageSparks} language={stageLanguage} hotComments={share.hotComments}
+				showHotComments={stageHotComments} onSparksAvailable={(available) => { sparksAvailable = available; }}
+				onStageActivity={revealControls} onLyricSeek={seekTo} {chromeHidden} {chromeHeight} {getLevels} />
+		</section>
 	</main>
 
 	<audio
@@ -450,26 +440,10 @@
 		box-sizing: border-box;
 	}
 
-	.display-tabs, .stage-source {
+	.stage-source {
 		display: flex;
 		align-items: center;
 		gap: 6px;
-	}
-
-	.display-tabs button {
-		min-height: 44px;
-		border: 0;
-		border-radius: 999px;
-		padding: 6px 14px;
-		background: transparent;
-		color: rgb(255 255 255 / 55%);
-		font: 600 13px 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', sans-serif;
-		cursor: pointer;
-	}
-
-	.display-tabs button[aria-pressed='true'] {
-		background: rgb(255 255 255 / 14%);
-		color: #fff;
 	}
 
 	.stage-source { margin-left: auto; gap: 14px; color: rgb(255 255 255 / 45%); font-size: 11px; }
@@ -672,15 +646,6 @@
 		background: #fff;
 	}
 
-	.lyrics-stage {
-		height: 100%;
-		min-width: 0;
-		min-height: 0;
-		overflow: hidden;
-		padding-top: 24px;
-		box-sizing: border-box;
-	}
-
 	/* 律动占满视口，顶栏和播放条叠在舞台上，显隐不会改变歌词构图。 */
 	.player-shell.stage-mode { --edge: clamp(16px, 3vw, 48px); display: block; height: 100dvh; }
 	.stage-mode .stage, .rhythm-stage { position: absolute; inset: 0; margin: 0; padding: 0; max-width: none; }
@@ -717,7 +682,6 @@
 		opacity: 0;
 		pointer-events: none;
 	}
-	.stage-mode .display-tabs button { color: rgb(255 255 255 / 85%); }
 	.fullscreen-button {
 		display: grid;
 		place-items: center;
@@ -826,7 +790,6 @@
 		.transport { margin: 0; }
 		.volume-control { justify-self: end; margin: 0; }
 		.error { grid-column: 1 / -1; margin: 4px 0; }
-		.lyrics-stage { padding-top: 0; }
 		.stage-mode .identity { grid-template-columns: 44px minmax(0, 1fr) 56px; gap: 0 12px; }
 		.stage-mode .volume-control { grid-row: 3; grid-column: 2 / -1; width: min(208px, 100%); }
 		.stage-mode .error { grid-row: 4; }

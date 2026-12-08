@@ -40,7 +40,6 @@ export type ShareMetadata = ShareStageSnapshot & {
 	quality: 'standard' | 'high' | 'lossless';
 	template: ShareTemplate;
 	cardSquare: boolean;
-	defaultView?: 'lyrics' | 'stage';
 	mode: 'full' | 'clip';
 	durationMs: number;
 	lyrics: Array<{
@@ -696,7 +695,6 @@ export function createShareApi(options: ShareApiOptions) {
 			artists: metadata.artists,
 			template: metadata.template,
 			cardSquare: metadata.cardSquare,
-			defaultView: metadata.defaultView ?? 'lyrics',
 			...parseStageSnapshot(metadata),
 			mode: metadata.mode,
 			durationMs: row.duration_ms,
@@ -1161,7 +1159,6 @@ function parseMetadata(value: unknown): { ok: true; value: ShareMetadata } | { o
 	const quality = value.quality;
 	const template = value.template;
 	const cardSquare = value.cardSquare;
-	const defaultView = value.defaultView;
 	const mode = value.mode;
 	const durationMs = value.durationMs;
 	if (!title) return { ok: false, field: 'title' };
@@ -1175,9 +1172,6 @@ function parseMetadata(value: unknown): { ok: true; value: ShareMetadata } | { o
 	}
 	if (typeof template !== 'string' || !templates.has(template)) return { ok: false, field: 'template' };
 	if (typeof cardSquare !== 'boolean') return { ok: false, field: 'cardSquare' };
-	if (defaultView !== undefined && defaultView !== 'lyrics' && defaultView !== 'stage') {
-		return { ok: false, field: 'defaultView' };
-	}
 	if (mode !== 'full' && mode !== 'clip') return { ok: false, field: 'mode' };
 	if (!isIntegerInRange(durationMs, 0, maxDurationMs)) return { ok: false, field: 'durationMs' };
 	if (mode === 'clip' && durationMs === 0) return { ok: false, field: 'durationMs' };
@@ -1306,7 +1300,6 @@ function parseMetadata(value: unknown): { ok: true; value: ShareMetadata } | { o
 			quality,
 			template: template as ShareMetadata['template'],
 			cardSquare,
-			...(defaultView === undefined ? {} : { defaultView }),
 			...parseStageSnapshot(value),
 			mode,
 			durationMs,

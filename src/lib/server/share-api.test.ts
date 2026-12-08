@@ -36,8 +36,8 @@ describe('share management HTTP API', () => {
 		await rm(directory, { recursive: true, force: true });
 	});
 
-	// 分享者指定的打开视图须到达听众页面，也必须区分复用快照。
-	it('publishes the chosen default view and keeps different opening views separate', async () => {
+	// 打开视图字段已废弃，旧客户端携带它仍能创建分享。
+	it('accepts and drops the retired default view field', async () => {
 		await api.close();
 		api = createShareApi({
 			databasePath: join(directory, 'shares.sqlite'), mediaDirectory: join(directory, 'media'),
@@ -48,33 +48,14 @@ describe('share management HTTP API', () => {
 			}
 		});
 		const headers = { authorization: 'Bearer local-test-token', 'content-type': 'application/json' };
-		const snapshot = { ...metadata, defaultView: 'stage' };
+		// 打开视图字段已废弃：旧客户端继续携带也不能被拒收，更不能进入听众页面。
 		const created = await api.fetch(new Request('http://share.test/api/shares', {
-			method: 'POST', headers: { ...headers, 'idempotency-key': 'opening-view-stage' },
-			body: JSON.stringify(snapshot)
+			method: 'POST', headers: { ...headers, 'idempotency-key': 'retired-view' },
+			body: JSON.stringify({ ...metadata, defaultView: 'lyrics' })
 		}));
 		expect(created.status).toBe(201);
 		const share = await created.json();
-		await api.fetch(new Request(`http://share.test/api/shares/${share.id}/audio`, {
-			method: 'PUT', headers: { ...headers, 'content-type': 'audio/mpeg' }, body: new Uint8Array([1, 2, 3, 4])
-		}));
-		let detail: { url?: string; status?: string } = {};
-		await expect.poll(async () => {
-			detail = await (await api.fetch(new Request(`http://share.test/api/shares/${share.id}`, { headers }))).json();
-			return detail.status;
-		}).toBe('ready');
-		const token = new URL(detail.url!).pathname.split('/').at(-1);
-		const published = await (await api.fetch(new Request(`http://share.test/api/public/${token}`))).json();
-		expect(published.defaultView).toBe('stage');
-		const lookup = (value: unknown) => api.fetch(new Request('http://share.test/api/shares/reuse', {
-			method: 'POST', headers, body: JSON.stringify(value)
-		}));
-		expect((await lookup(snapshot)).status).toBe(200);
-		expect((await lookup({ ...snapshot, defaultView: 'lyrics' })).status).toBe(204);
-		expect((await lookup(metadata)).status).toBe(204);
-		const invalid = await lookup({ ...snapshot, defaultView: 'unknown' });
-		expect(invalid.status).toBe(400);
-		expect(await invalid.json()).toEqual({ error: 'invalid_metadata', field: 'defaultView' });
+		expect(share.metadata).not.toHaveProperty('defaultView');
 	});
 
 	// 有效舞台快照参与分享复用，并原样提供给听众；坏主题不能阻塞分享。
@@ -110,7 +91,7 @@ describe('share management HTTP API', () => {
 		const { url } = await (await lookup(snapshot)).json();
 		const token = new URL(url).pathname.split('/').at(-1);
 		const published = await (await api.fetch(new Request(`http://share.test/api/public/${token}`))).json();
-		expect(published).toMatchObject({ defaultView: 'stage', ...stage });
+		expect(published).toMatchObject({ ...stage });
 		expect((await lookup({ ...snapshot, stageAppearance: 'dark' })).status).toBe(204);
 
 		const invalid = [
@@ -126,7 +107,6 @@ describe('share management HTTP API', () => {
 			const response = await create(`stage-invalid-${index}`, { ...snapshot, ...patch });
 			expect(response.status).toBe(201);
 			const stored = (await response.json()).metadata;
-			expect(stored.defaultView).toBe('stage');
 			for (const key of Object.keys(stage)) expect(stored).not.toHaveProperty(key);
 		}
 	});
@@ -187,9 +167,6 @@ describe('share management HTTP API', () => {
 		expect(reused.url).toBe(original.url);
 		expect(reused.expiresAt).toBe(original.expiresAt);
 		expect(reused.lastOpenedAt).toBeUndefined();
-		const token = new URL(original.url).pathname.split('/').at(-1);
-		const legacyPage = await (await api.fetch(new Request(`http://share.test/api/public/${token}`))).json();
-		expect(legacyPage.defaultView).toBe('lyrics');
 		const listing = await (await api.fetch(new Request('http://share.test/api/shares', { headers }))).json();
 		expect(listing.shares).toHaveLength(1);
 	});

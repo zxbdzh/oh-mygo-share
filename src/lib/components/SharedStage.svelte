@@ -154,6 +154,16 @@
 
 {#if useFolia}
 	<div class="folia-stage" style:background-color={scene.theme.backgroundColor}>
+		<!-- 舞台脚本就绪前先给封面和标题，避免首屏是一块纯色空白。 -->
+		{#if !frameDocument && !failed}
+			<div class="stage-placeholder" style:color={scene.theme.primaryColor} aria-hidden="true">
+				{#if props.coverUrl}<img src={props.coverUrl} alt="" />{/if}
+				<div class="placeholder-copy">
+					<strong>{props.title}</strong>
+					{#if props.share.artists}<span>{props.share.artists}</span>{/if}
+				</div>
+			</div>
+		{/if}
 		<!-- 热评期间保留已加载的舞台并继续校时，回到歌词时无需重新挂载。 -->
 		<iframe
 			bind:this={frame}
@@ -183,6 +193,35 @@
 
 <style>
 	.folia-stage { display: grid; width: 100%; height: 100%; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+
+	.stage-placeholder {
+		position: relative;
+		grid-area: 1 / 1;
+		display: grid;
+		place-items: center;
+		overflow: hidden;
+	}
+	/* 封面只做氛围底，模糊后不会和标题抢视线。 */
+	.stage-placeholder img {
+		position: absolute;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		object-fit: cover;
+		filter: blur(28px) saturate(.85);
+		opacity: .34;
+		transform: scale(1.12);
+	}
+	.placeholder-copy {
+		position: relative;
+		display: grid;
+		gap: 8px;
+		padding: 0 32px;
+		text-align: center;
+		text-wrap: balance;
+	}
+	.placeholder-copy strong { font-size: clamp(20px, 3.4vw, 40px); font-weight: 600; line-height: 1.25; }
+	.placeholder-copy span { font-size: clamp(13px, 1.5vw, 17px); opacity: .72; }
 	iframe, .hot-comment { grid-area: 1 / 1; }
 	iframe { display: block; width: 100%; height: 100%; border: 0; }
 	iframe.covered { visibility: hidden; }

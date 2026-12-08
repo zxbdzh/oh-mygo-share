@@ -68,7 +68,6 @@ export type ShareMetadata = ShareStageSnapshot & {
 	artists: string;
 	template: ShareTemplate;
 	cardSquare: boolean;
-	defaultView?: 'lyrics' | 'stage';
 	mode: 'full' | 'clip';
 	durationMs: number;
 	lyrics: ShareLyric[];
