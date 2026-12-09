@@ -1,4 +1,6 @@
 import { copyFile, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -949,6 +951,179 @@ describe('share management HTTP API', () => {
 		} finally {
 			await sweepApi.close();
 			await rm(directory, { recursive: true, force: true });
+		}
+	});
+});
+
+describe('remote audio download', () => {
+	let directory: string;
+
+	beforeEach(async () => {
+		directory = await mkdtemp(join(tmpdir(), 'oh-mygo-share-remote-'));
+	});
+
+	afterEach(async () => {
+		await rm(directory, { recursive: true, force: true });
+	});
+
+	const createApi = (allowPrivateAudioHosts = true) => {
+		let copies = 0;
+		const api = createShareApi({
+			databasePath: join(directory, 'shares.sqlite'),
+			mediaDirectory: join(directory, 'media'),
+			adminToken: 'local-test-token',
+			allowPrivateAudioHosts,
+			mediaProcessor: async (sourcePath: string, outputPath: string) => {
+				copies++;
+				await copyFile(sourcePath, outputPath);
+				return { mimeType: 'audio/mpeg', durationMs: 180_000 };
+			}
+		});
+		return { api, copies: () => copies };
+	};
+
+	const createRemote = (api: ReturnType<typeof createShareApi>, body: Record<string, unknown>, key: string) =>
+		api.fetch(
+			new Request('http://share.test/api/shares', {
+				method: 'POST',
+				headers: {
+					authorization: 'Bearer local-test-token',
+					'content-type': 'application/json',
+					'idempotency-key': key
+				},
+				body: JSON.stringify(body)
+			})
+		);
+
+	const waitForStatus = async (api: ReturnType<typeof createShareApi>, id: string, want: string) => {
+		for (let attempt = 0; attempt < 100; attempt++) {
+			const response = await api.fetch(
+				new Request(`http://share.test/api/shares/${id}`, {
+					headers: { authorization: 'Bearer local-test-token' }
+				})
+			);
+			const detail = await response.json();
+			if (detail.status === want) return detail;
+			await new Promise<void>((resolve) => setTimeout(resolve, 5));
+		}
+		return { status: 'timeout' };
+	};
+
+	const serveAudio = async (handler: Parameters<typeof createServer>[0]) => {
+		const server = createServer(handler);
+		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+		const { port } = server.address() as AddressInfo;
+		return { server, port };
+	};
+
+	// 客户端只发直链，服务端下载后走同一套裁剪与发布流程；直链不进入分享快照。
+	it('downloads the song and publishes it without storing the URL', async () => {
+		const seen: Array<Record<string, string | string[] | undefined>> = [];
+		const { server, port } = await serveAudio((request, response) => {
+			seen.push(request.headers);
+			response.writeHead(200, { 'content-type': 'audio/mpeg' });
+			response.end(Buffer.from('remote audio bytes'));
+		});
+		const { api } = createApi();
+		try {
+			const created = await createRemote(
+				api,
+				{
+					...metadata,
+					audioUrl: `http://127.0.0.1:${port}/song.mp3`,
+					audioType: 'mp3',
+					audioHeaders: { referer: 'https://music.example/', 'user-agent': 'MyGo/1.0' }
+				},
+				'remote-success'
+			);
+			expect(created.status).toBe(201);
+			const share = await created.json();
+			expect(share.status).toBe('fetching');
+
+			const detail = await waitForStatus(api, share.id, 'ready');
+			expect(detail.status).toBe('ready');
+			expect(detail.metadata).not.toHaveProperty('audioUrl');
+			expect(detail.metadata).not.toHaveProperty('audioHeaders');
+			expect(seen[0]?.referer).toBe('https://music.example/');
+			expect(seen[0]?.['user-agent']).toBe('MyGo/1.0');
+		} finally {
+			await api.close();
+			server.close();
+		}
+	});
+
+	// 直链失效不能被当作分享失败：状态回到 awaiting_upload，客户端还能走上传兜底。
+	it('falls back to awaiting_upload when the download fails', async () => {
+		const { server, port } = await serveAudio((_request, response) => {
+			response.writeHead(404);
+			response.end();
+		});
+		const { api, copies } = createApi();
+		try {
+			const created = await createRemote(
+				api,
+				{ ...metadata, audioUrl: `http://127.0.0.1:${port}/missing.mp3`, audioType: 'mp3' },
+				'remote-fallback'
+			);
+			const share = await created.json();
+			const detail = await waitForStatus(api, share.id, 'awaiting_upload');
+			expect(detail.status).toBe('awaiting_upload');
+			expect(copies()).toBe(0);
+
+			const uploaded = await api.fetch(
+				new Request(`http://share.test/api/shares/${share.id}/audio`, {
+					method: 'PUT',
+					headers: { authorization: 'Bearer local-test-token', 'content-type': 'audio/mpeg' },
+					body: new Uint8Array([1, 2, 3, 4])
+				})
+			);
+			expect(uploaded.status).toBe(202);
+		} finally {
+			await api.close();
+			server.close();
+		}
+	});
+
+	// 账号凭据不能借代下链路离开客户端。
+	it('rejects credentials in the fetch headers', async () => {
+		const { api } = createApi();
+		try {
+			const response = await createRemote(
+				api,
+				{
+					...metadata,
+					audioUrl: 'https://music.example/song.mp3',
+					audioType: 'mp3',
+					audioHeaders: { cookie: 'token=secret' }
+				},
+				'remote-secret-header'
+			);
+			expect(response.status).toBe(400);
+			expect(await response.json()).toEqual({ error: 'invalid_metadata', field: 'audioHeaders' });
+		} finally {
+			await api.close();
+		}
+	});
+
+	// 生产模式挡住私网与明文地址，避免服务端变成内网探测跳板。
+	it('refuses private and plain-http addresses outside development', async () => {
+		const { server, port } = await serveAudio((_request, response) => {
+			response.writeHead(200, { 'content-type': 'audio/mpeg' });
+			response.end(Buffer.from('should not be fetched'));
+		});
+		const { api } = createApi(false);
+		try {
+			const created = await createRemote(
+				api,
+				{ ...metadata, audioUrl: `http://127.0.0.1:${port}/song.mp3`, audioType: 'mp3' },
+				'remote-private'
+			);
+			const share = await created.json();
+			const detail = await waitForStatus(api, share.id, 'awaiting_upload');
+			expect(detail.status).toBe('awaiting_upload');
+		} finally {
+			await api.close();
+			server.close();
 		}
 	});
 });

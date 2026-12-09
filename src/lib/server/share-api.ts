@@ -1,4 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 import Database from 'better-sqlite3';
 import { constants, createReadStream, createWriteStream, mkdirSync } from 'node:fs';
 import { copyFile, readFile, readdir, rm, stat } from 'node:fs/promises';
@@ -31,6 +33,21 @@ const acceptedMediaTypes = new Set([
 	'audio/wav',
 	'audio/x-wav'
 ]);
+// 客户端只解析音源，把短时效直链交给服务端代下；这些字段不进入分享快照与数据库。
+const remoteAudioTypes: Record<string, string> = {
+	mp3: 'audio/mpeg',
+	flac: 'audio/flac',
+	ogg: 'audio/ogg',
+	wav: 'audio/wav',
+	m4a: 'audio/mp4',
+	aac: 'audio/aac'
+};
+// 直链只需要这几个取流头；账号 Cookie、Authorization 等凭据永远不接收。
+const remoteHeaderNames = new Set(['referer', 'user-agent', 'origin', 'accept', 'accept-language']);
+const maxRemoteHeaders = 8;
+const maxRemoteHeaderLength = 1024;
+const remoteFetchTimeoutMs = 5 * 60 * 1000;
+const maxRemoteRedirects = 3;
 
 export type ShareMetadata = ShareStageSnapshot & {
 	title: string;
@@ -70,7 +87,16 @@ export type ShareApiOptions = {
 	maxConcurrentJobs?: number;
 	maxAudioDurationMs?: number;
 	mediaProcessor?: MediaProcessor;
+	// 仅测试与本地联调允许 http 和私网地址；生产必须为 false 以挡住 SSRF。
+	allowPrivateAudioHosts?: boolean;
 	now?: () => Date;
+};
+
+// RemoteAudio 是客户端解析出的音源直链，只用于本次下载，不写库、不进日志。
+export type RemoteAudio = {
+	url: string;
+	type: string;
+	headers: Record<string, string>;
 };
 
 export type ProcessedMedia = { mimeType: string; durationMs: number };
@@ -159,6 +185,7 @@ export function createShareApi(options: ShareApiOptions) {
 	const insertShare = db.prepare<{
 		id: string;
 		publicToken: string;
+		status: string;
 		metadata: string;
 		idempotencyKey: string;
 		requestHash: string;
@@ -167,14 +194,14 @@ export function createShareApi(options: ShareApiOptions) {
 		INSERT INTO shares (
 			id, public_token, status, metadata_json, idempotency_key, request_hash, created_at, updated_at
 		) VALUES (
-			@id, @publicToken, 'awaiting_upload', @metadata, @idempotencyKey, @requestHash, @createdAt, @createdAt
+			@id, @publicToken, @status, @metadata, @idempotencyKey, @requestHash, @createdAt, @createdAt
 		)
 	`);
 	const reserveUpload = db.prepare<[string, string, string]>(
 		"UPDATE shares SET status = 'uploading', input_mime_type = ?, error_code = NULL, updated_at = ? WHERE id = ? AND status IN ('awaiting_upload', 'failed')"
 	);
 	const setProcessing = db.prepare<[string, string]>(
-		"UPDATE shares SET status = 'processing', updated_at = ? WHERE id = ? AND status = 'uploading'"
+		"UPDATE shares SET status = 'processing', updated_at = ? WHERE id = ? AND status IN ('uploading', 'fetching')"
 	);
 	const setReady = db.prepare<[string, string, number, string, string, string]>(`
 		UPDATE shares
@@ -186,19 +213,24 @@ export function createShareApi(options: ShareApiOptions) {
 		WHERE id = ? AND status = 'processing'
 	`);
 	const findInterruptedJobs = db.prepare(
-		"SELECT id, status, input_mime_type, metadata_json FROM shares WHERE status IN ('uploading', 'processing')"
+		"SELECT id, status, input_mime_type, metadata_json FROM shares WHERE status IN ('uploading', 'fetching', 'processing')"
 	);
 	const resetInterruptedUpload = db.prepare<[string, string]>(`
 		UPDATE shares SET status = 'awaiting_upload', input_mime_type = NULL, error_code = NULL, updated_at = ?
 		WHERE id = ? AND status = 'uploading'
 	`);
+	// 代下失败或服务重启都回到 awaiting_upload，由客户端接管上传。
+	const resetFetching = db.prepare<[string, string]>(`
+		UPDATE shares SET status = 'awaiting_upload', input_mime_type = NULL, error_code = NULL, updated_at = ?
+		WHERE id = ? AND status = 'fetching'
+	`);
 	const setCover = db.prepare<[string, string, string, string, string]>(`
 		UPDATE shares SET cover_path = ?, cover_mime_type = ?, cover_hash = ?, updated_at = ?
-		WHERE id = ? AND status IN ('awaiting_upload', 'failed') AND cover_path IS NULL
+		WHERE id = ? AND status IN ('awaiting_upload', 'fetching', 'failed') AND cover_path IS NULL
 	`);
 	const revokeShare = db.prepare<[string, string, string]>(`
 		UPDATE shares SET status = 'revoked', revoked_at = ?, updated_at = ?
-		WHERE id = ? AND status IN ('awaiting_upload', 'uploading', 'processing', 'ready', 'failed')
+		WHERE id = ? AND status IN ('awaiting_upload', 'fetching', 'uploading', 'processing', 'ready', 'failed')
 	`);
 	const touchShare = db.prepare<[string, string, string, string, string]>(`
 		UPDATE shares SET last_opened_at = ?, expires_at = ?, updated_at = ?
@@ -366,10 +398,14 @@ export function createShareApi(options: ShareApiOptions) {
 
 			const parsed = parseMetadata(raw);
 			if (!parsed.ok) return json({ error: 'invalid_metadata', field: parsed.field }, 400);
+			const remote = parsed.audio;
 
 			const metadata = JSON.stringify(parsed.value);
 			const requestHash = createHash('sha256').update(metadata).digest('hex');
 			const createdAt = now().toISOString();
+			const status = remote ? 'fetching' : 'awaiting_upload';
+			// 事务里不能发起网络请求；先记下代下任务，提交后再启动。
+			const pendingFetches: Array<{ id: string; audio: RemoteAudio; metadata: ShareMetadata }> = [];
 			const outcome = db.transaction(() => {
 				const existing = findByIdempotencyKey.get({ key: idempotencyKey }) as
 					| { id: string; status: string; metadata_json: string; request_hash: string }
@@ -384,19 +420,26 @@ export function createShareApi(options: ShareApiOptions) {
 				insertShare.run({
 					id,
 					publicToken: randomBytes(32).toString('base64url'),
+					status,
 					metadata,
 					idempotencyKey,
 					requestHash,
 					createdAt
 				});
+				if (remote) pendingFetches.push({ id, audio: remote, metadata: parsed.value });
 				return json(
-					{ id, status: 'awaiting_upload', metadata: parsed.value },
+					{ id, status, metadata: parsed.value },
 					201,
 					{ location: `/api/shares/${id}` }
 				);
 			}).immediate();
 
-			if (outcome instanceof Response) return outcome;
+			if (outcome instanceof Response) {
+				for (const pending of pendingFetches) {
+					startRemoteAudio(pending.id, pending.audio, pending.metadata);
+				}
+				return outcome;
+			}
 			if (outcome.kind === 'conflict') return json({ error: 'idempotency_conflict' }, 409);
 			if (outcome.row.status === 'ready') {
 				const readyShare = findById.get({ id: outcome.row.id }) as ShareRow | undefined;
@@ -471,6 +514,97 @@ export function createShareApi(options: ShareApiOptions) {
 		return json({ error: row.status === 'revoked' ? 'already_revoked' : 'cannot_revoke' }, 409);
 	}
 
+	// 上传和代下共用同一份并发与磁盘预留，代下不能绕过既有上限。
+	async function reserveJob(contentLength: number): Promise<Response | { release: () => void; maxBytes: number }> {
+		const previousAdmission = admissionLock;
+		let unlockAdmission!: () => void;
+		admissionLock = new Promise<void>((resolve) => { unlockAdmission = resolve; });
+		await previousAdmission;
+		let reservation = 0;
+		try {
+			if (admittedUploads >= maxConcurrentJobs) return json({ error: 'processing_busy' }, 429, { 'retry-after': '5' });
+			// 同时预留输入和输出空间；拒绝新任务，不清除仍有效的分享。
+			reservation = 2 * (Number.isSafeInteger(contentLength) && contentLength > 0 ? contentLength : maxUploadBytes);
+			if (await mediaStorageBytes() + reservedStorage + reservation > maxStorageBytes) {
+				return json({ error: 'storage_limit_exceeded' }, 507);
+			}
+			admittedUploads++;
+			reservedStorage += reservation;
+		} finally { unlockAdmission(); }
+		let released = false;
+		return {
+			maxBytes: Math.min(maxUploadBytes, reservation / 2),
+			release: () => {
+				if (released) return;
+				released = true;
+				admittedUploads--;
+				reservedStorage -= reservation;
+			}
+		};
+	}
+
+	function startRemoteAudio(id: string, audio: RemoteAudio, metadata: ShareMetadata): void {
+		trackProcessing(fetchRemoteAudio(id, audio, metadata));
+	}
+
+	async function fetchRemoteAudio(id: string, audio: RemoteAudio, metadata: ShareMetadata): Promise<void> {
+		const mimeType = remoteAudioTypes[audio.type];
+		const inputPath = join(options.mediaDirectory, `.${id}.upload`);
+		if (!mimeType) {
+			resetFetching.run(now().toISOString(), id);
+			return;
+		}
+		const admitted = await reserveJob(0);
+		if (admitted instanceof Response) {
+			// 忙或空间不足时不占住这次请求，直接交回客户端上传。
+			resetFetching.run(now().toISOString(), id);
+			return;
+		}
+		try {
+			const bytes = await downloadRemoteAudio(audio, inputPath, admitted.maxBytes, options.allowPrivateAudioHosts === true);
+			if (bytes === 0) throw new Error('empty_audio');
+			setProcessing.run(now().toISOString(), id);
+			trackProcessing(processUpload(id, inputPath, mimeType, metadata).finally(admitted.release));
+		} catch {
+			// 直链过期、CDN 拒绝或地址校验不通过都不算最终失败，让客户端走上传兜底。
+			await rm(inputPath, { force: true }).catch(() => undefined);
+			resetFetching.run(now().toISOString(), id);
+			admitted.release();
+		}
+	}
+
+	async function downloadRemoteAudio(
+		audio: RemoteAudio,
+		destination: string,
+		maxBytes: number,
+		allowPrivate: boolean
+	): Promise<number> {
+		let current = new URL(audio.url);
+		for (let hop = 0; hop <= maxRemoteRedirects; hop++) {
+			// 每一跳都重新校验，重定向不能把请求带去内网地址。
+			await assertRemoteAddress(current, allowPrivate);
+			const response = await fetch(current, {
+				headers: audio.headers,
+				redirect: 'manual',
+				signal: AbortSignal.timeout(remoteFetchTimeoutMs)
+			});
+			if (response.status >= 300 && response.status < 400) {
+				const location = response.headers.get('location');
+				await response.body?.cancel().catch(() => undefined);
+				if (!location) throw new Error('audio_redirect_missing');
+				current = new URL(location, current);
+				continue;
+			}
+			if (!response.ok || !response.body) throw new Error('audio_fetch_failed');
+			return await writeBoundedUpload(
+				response.body as unknown as ReadableStream<Uint8Array>,
+				destination,
+				maxBytes
+			);
+		}
+		throw new Error('audio_redirect_limit');
+	}
+
 	async function uploadAudio(request: Request, id: string): Promise<Response> {
 		const row = findById.get({ id }) as ShareRow | undefined;
 		if (!row) return json({ error: 'not_found' }, 404);
@@ -487,22 +621,9 @@ export function createShareApi(options: ShareApiOptions) {
 			return json({ error: 'upload_too_large' }, 413);
 		}
 		if (!request.body) return json({ error: 'missing_audio' }, 400);
-		let reservation = 0;
-		const previousAdmission = admissionLock;
-		let unlockAdmission!: () => void;
-		admissionLock = new Promise<void>((resolve) => { unlockAdmission = resolve; });
-		await previousAdmission;
-		try {
-			if (admittedUploads >= maxConcurrentJobs) return json({ error: 'processing_busy' }, 429, { 'retry-after': '5' });
-			// 同时预留输入和输出空间；拒绝新任务，不清除仍有效的分享。
-			reservation = 2 * (Number.isSafeInteger(contentLength) && contentLength > 0 ? contentLength : maxUploadBytes);
-			if (await mediaStorageBytes() + reservedStorage + reservation > maxStorageBytes) {
-				return json({ error: 'storage_limit_exceeded' }, 507);
-			}
-			admittedUploads++;
-			reservedStorage += reservation;
-		} finally { unlockAdmission(); }
-		const releaseReservation = () => { admittedUploads--; reservedStorage -= reservation; };
+		const admitted = await reserveJob(contentLength);
+		if (admitted instanceof Response) return admitted;
+		const releaseReservation = admitted.release;
 
 		if (reserveUpload.run(mimeType, now().toISOString(), id).changes !== 1) {
 			releaseReservation();
@@ -511,7 +632,7 @@ export function createShareApi(options: ShareApiOptions) {
 
 		const inputPath = join(options.mediaDirectory, `.${id}.upload`);
 		try {
-			const uploadedBytes = await writeBoundedUpload(request.body, inputPath, Math.min(maxUploadBytes, reservation / 2));
+			const uploadedBytes = await writeBoundedUpload(request.body, inputPath, admitted.maxBytes);
 			if (uploadedBytes === 0) throw new Error('empty_audio');
 			setProcessing.run(now().toISOString(), id);
 			trackProcessing(processUpload(id, inputPath, mimeType, JSON.parse(row.metadata_json) as ShareMetadata).finally(releaseReservation));
@@ -531,7 +652,8 @@ export function createShareApi(options: ShareApiOptions) {
 	async function uploadCover(request: Request, id: string): Promise<Response> {
 		const row = findById.get({ id }) as ShareRow | undefined;
 		if (!row) return json({ error: 'not_found' }, 404);
-		if (row.status !== 'awaiting_upload' && row.status !== 'failed') {
+		// 代下期间也允许先上传封面，客户端不必等音频就绪。
+		if (row.status !== 'awaiting_upload' && row.status !== 'fetching' && row.status !== 'failed') {
 			return json({ error: 'cover_not_allowed' }, 409);
 		}
 
@@ -563,7 +685,7 @@ export function createShareApi(options: ShareApiOptions) {
 			}
 			const hash = createHash('sha256').update(bytes).digest('hex');
 			const current = findById.get({ id }) as ShareRow | undefined;
-			if (!current || (current.status !== 'awaiting_upload' && current.status !== 'failed')) {
+			if (!current || (current.status !== 'awaiting_upload' && current.status !== 'fetching' && current.status !== 'failed')) {
 				return json({ error: 'cover_not_allowed' }, 409);
 			}
 			if (current.cover_hash) {
@@ -890,6 +1012,13 @@ export function createShareApi(options: ShareApiOptions) {
 				continue;
 			}
 
+			// 代下无法从中断处续传，重启后一律交回客户端上传。
+			if (row.status === 'fetching') {
+				await rm(inputPath, { force: true }).catch(() => undefined);
+				resetFetching.run(timestamp, row.id);
+				continue;
+			}
+
 			if (!row.input_mime_type || !acceptedMediaTypes.has(row.input_mime_type)) {
 				markFailed.run('processing_interrupted', timestamp, row.id);
 				continue;
@@ -1096,6 +1225,45 @@ function validImageSignature(mimeType: string, bytes: Uint8Array): boolean {
 	);
 }
 
+// 代下的 SSRF 边界：生产只允许 HTTPS 公网地址；测试可显式放开私网。
+async function assertRemoteAddress(url: URL, allowPrivate: boolean): Promise<void> {
+	if (url.protocol !== 'https:' && !(allowPrivate && url.protocol === 'http:')) {
+		throw new Error('audio_url_unsafe');
+	}
+	if (url.username.length > 0 || url.password.length > 0) throw new Error('audio_url_unsafe');
+	if (allowPrivate) return;
+	// URL.hostname 对 IPv6 带方括号，lookup 不认。
+	const hostname = url.hostname.replace(/^\[|\]$/g, '');
+	const addresses = await lookup(hostname, { all: true, verbatim: true });
+	if (addresses.length === 0 || addresses.some(({ address }) => !isPublicAddress(address))) {
+		throw new Error('audio_url_unsafe');
+	}
+}
+
+function isPublicAddress(address: string): boolean {
+	if (isIP(address) === 4) {
+		const parts = address.split('.');
+		const a = Number(parts[0]);
+		const b = Number(parts[1]);
+		return !(
+			a === 0 || a === 10 || a === 127 || a >= 224 ||
+			(a === 100 && b >= 64 && b <= 127) ||
+			(a === 169 && b === 254) ||
+			(a === 172 && b >= 16 && b <= 31) ||
+			(a === 192 && (b === 0 || b === 168)) ||
+			(a === 198 && (b === 18 || b === 19))
+		);
+	}
+	if (isIP(address) === 6) {
+		const normalized = address.toLowerCase();
+		if (normalized === '::' || normalized === '::1') return false;
+		const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(normalized);
+		if (mapped) return isPublicAddress(mapped[1]);
+		return !/^(fc|fd|fe8|fe9|fea|feb)/.test(normalized);
+	}
+	return false;
+}
+
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
 	return error instanceof Error && 'code' in error;
 }
@@ -1139,7 +1307,9 @@ async function readJson(request: Request): Promise<unknown> {
 	return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-function parseMetadata(value: unknown): { ok: true; value: ShareMetadata } | { ok: false; field: string } {
+function parseMetadata(
+	value: unknown
+): { ok: true; value: ShareMetadata; audio?: RemoteAudio } | { ok: false; field: string } {
 	if (!isRecord(value)) return { ok: false, field: 'body' };
 	const title = boundedText(value.title, 500);
 	const artists =
@@ -1282,6 +1452,35 @@ function parseMetadata(value: unknown): { ok: true; value: ShareMetadata } | { o
 			return { ok: false, field: 'sourceUrl' };
 		}
 	}
+	// 直链只随本次请求进来，不放进 metadata：快照哈希和复用记录都保持稳定。
+	let audio: RemoteAudio | undefined;
+	if (value.audioUrl !== undefined) {
+		if (typeof value.audioUrl !== 'string' || value.audioUrl.length > 4096) {
+			return { ok: false, field: 'audioUrl' };
+		}
+		let parsedURL: URL;
+		try {
+			parsedURL = new URL(value.audioUrl);
+		} catch {
+			return { ok: false, field: 'audioUrl' };
+		}
+		if (
+			(parsedURL.protocol !== 'https:' && parsedURL.protocol !== 'http:') ||
+			parsedURL.username.length > 0 ||
+			parsedURL.password.length > 0
+		) {
+			return { ok: false, field: 'audioUrl' };
+		}
+		if (typeof value.audioType !== 'string' || !remoteAudioTypes[value.audioType]) {
+			return { ok: false, field: 'audioType' };
+		}
+		const headers = parseRemoteHeaders(value.audioHeaders);
+		if (headers === null) return { ok: false, field: 'audioHeaders' };
+		audio = { url: parsedURL.toString(), type: value.audioType, headers };
+	} else if (value.audioType !== undefined || value.audioHeaders !== undefined) {
+		return { ok: false, field: 'audioUrl' };
+	}
+
 	let coverHash: string | undefined;
 	if (value.coverHash !== undefined) {
 		if (typeof value.coverHash !== 'string' || !/^[a-f0-9]{64}$/.test(value.coverHash)) {
@@ -1311,8 +1510,26 @@ function parseMetadata(value: unknown): { ok: true; value: ShareMetadata } | { o
 			...(clipStartMs === undefined ? {} : { clipStartMs, clipEndMs }),
 			...(sourceUrl ? { sourceUrl } : {}),
 			...(coverHash ? { coverHash } : {})
-		}
+		},
+		...(audio ? { audio } : {})
 	};
+}
+
+// 只接受取流必需的头；遇到 Cookie、Authorization 等凭据直接拒绝整个请求。
+function parseRemoteHeaders(value: unknown): Record<string, string> | null {
+	if (value === undefined) return {};
+	if (!isRecord(value)) return null;
+	const entries = Object.entries(value);
+	if (entries.length > maxRemoteHeaders) return null;
+	const headers: Record<string, string> = {};
+	for (const [name, raw] of entries) {
+		const key = name.toLowerCase();
+		if (!remoteHeaderNames.has(key) || typeof raw !== 'string' || raw.length > maxRemoteHeaderLength) return null;
+		// 换行会把一个头拆成两个，必须挡在写入请求之前。
+		if (/[\r\n\0]/.test(raw)) return null;
+		headers[key] = raw;
+	}
+	return headers;
 }
 
 // 舞台是可选快照；任何字段无效都丢弃整块，保留分享并由播放器做封面取色。

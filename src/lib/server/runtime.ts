@@ -26,6 +26,8 @@ export function getShareApi(): ShareApi {
 		maxStorageBytes: positiveInteger('SHARE_MAX_STORAGE_BYTES', 10 * 1024 * 1024 * 1024),
 		maxConcurrentJobs: positiveInteger('SHARE_MAX_CONCURRENT_JOBS', 2),
 		maxAudioDurationMs: positiveInteger('SHARE_MAX_DURATION_MS', 24 * 60 * 60 * 1000),
+		// 生产只允许 HTTPS 公网直链；本地开发放开 http 和内网，方便连本机音源联调。
+		allowPrivateAudioHosts: process.env.NODE_ENV !== 'production',
 		publicOrigin: process.env.PUBLIC_ORIGIN ?? 'http://localhost:3000'
 	});
 	sweepTimer ??= setInterval(() => {
