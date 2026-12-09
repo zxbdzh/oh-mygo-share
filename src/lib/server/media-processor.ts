@@ -75,7 +75,8 @@ export const processMediaFile: MediaProcessor = async (inputPath, outputPath, me
 			'1',
 			outputPath
 		],
-		{ windowsHide: true, timeout: 5 * 60 * 1000, maxBuffer: 1024 * 1024 }
+		// NAS 低负载机型上裁剪会明显变慢，超时按低配 ARM 处理。
+		{ windowsHide: true, timeout: 15 * 60 * 1000, maxBuffer: 1024 * 1024 }
 	);
 	try {
 		const processed = await probe(outputPath);
@@ -100,7 +101,7 @@ async function probe(path: string): Promise<ProbeResult> {
 	const { stdout } = await execute(
 		process.env.FFPROBE_PATH ?? 'ffprobe',
 		['-v', 'error', '-show_entries', 'format=duration,format_name:stream=codec_type:stream_disposition=attached_pic', '-of', 'json', path],
-		{ windowsHide: true, timeout: 30_000, maxBuffer: 1024 * 1024 }
+		{ windowsHide: true, timeout: 180_000, maxBuffer: 1024 * 1024 }
 	);
 	return JSON.parse(stdout) as ProbeResult;
 }

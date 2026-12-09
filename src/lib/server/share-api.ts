@@ -784,7 +784,9 @@ export function createShareApi(options: ShareApiOptions) {
 				await rm(outputPath, { force: true });
 				await cleanupTerminalMedia();
 			}
-		} catch {
+		} catch (error) {
+			// 只记录原因，不打印直链；缺了这条线上失败只能看到笼统的 processing_failed。
+			console.error('share media processing failed', id, error instanceof Error ? error.message : String(error));
 			await rm(outputPath, { force: true }).catch(() => undefined);
 			markFailed.run('media_processing_failed', now().toISOString(), id);
 		} finally {
