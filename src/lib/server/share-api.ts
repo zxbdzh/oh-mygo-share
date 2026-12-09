@@ -9,7 +9,7 @@ import { copyFile, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { processMediaFile } from './media-processor';
+import { processMediaFile, warmMediaProbe } from './media-processor';
 import type { ShareHotComment, ShareLyricWord, ShareStagePalette, ShareStageSnapshot, ShareStageTheme, ShareStageTuning, ShareTemplate } from '../types';
 import { SHARE_TEMPLATES } from '../types';
 import { SHARED_STAGE_STYLES } from '../shared-stage-styles';
@@ -291,6 +291,8 @@ export function createShareApi(options: ShareApiOptions) {
 	let runningProcessors = 0;
 	const processorWaiters: Array<() => void> = [];
 	const mediaProcessor = options.mediaProcessor ?? processMediaFile;
+	// 注入替身（测试）时没有真实 ffprobe，不要预热。
+	const warmProbe = options.mediaProcessor === undefined ? warmMediaProbe : () => {};
 	const publicOrigin = parsePublicOrigin(options.publicOrigin ?? 'http://localhost:3000');
 	const processingJobs = new Set<Promise<void>>();
 	const recoveryTask = recoverInterruptedJobs();
@@ -575,6 +577,8 @@ export function createShareApi(options: ShareApiOptions) {
 			return;
 		}
 		try {
+			// 与下载并行预热 ffprobe，媒体开始处理时缓存通常已经热了。
+			warmProbe();
 			const bytes = await downloadRemoteAudio(audio, inputPath, admitted.maxBytes, options.allowPrivateAudioHosts === true);
 			if (bytes === 0) throw new Error('empty_audio');
 			setProcessing.run(now().toISOString(), id);
@@ -652,6 +656,8 @@ export function createShareApi(options: ShareApiOptions) {
 			return json({ error: 'upload_too_large' }, 413);
 		}
 		if (!request.body) return json({ error: 'missing_audio' }, 400);
+		// 上传本身要花几秒到几十秒，同时把 ffprobe 读进缓存。
+		warmProbe();
 		const admitted = await reserveJob(contentLength);
 		if (admitted instanceof Response) return admitted;
 		const releaseReservation = admitted.release;

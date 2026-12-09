@@ -5,6 +5,25 @@ import type { MediaProcessor } from './share-api';
 
 const execute = promisify(execFile);
 
+let warming = false;
+
+/**
+ * 预热 ffprobe：慢磁盘上首次加载二进制和共享库要几十秒，而热起来后只要百毫秒级。
+ * 下载或上传音频时并行调用，等媒体真正开始时通常已经读完缓存。失败不影响处理。
+ */
+export function warmMediaProbe(): void {
+	if (warming) return;
+	warming = true;
+	execFile(
+		process.env.FFPROBE_PATH ?? 'ffprobe',
+		['-version'],
+		{ windowsHide: true, timeout: 30_000, maxBuffer: 1024 * 1024 },
+		() => {
+			warming = false;
+		}
+	);
+}
+
 const supportedTypes: Record<string, string> = {
 	'audio/aac': 'aac',
 	'audio/flac': 'flac',
