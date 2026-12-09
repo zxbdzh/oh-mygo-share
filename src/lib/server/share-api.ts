@@ -231,7 +231,7 @@ export function createShareApi(options: ShareApiOptions) {
 	`);
 	const setCover = db.prepare<[string, string, string, string, string]>(`
 		UPDATE shares SET cover_path = ?, cover_mime_type = ?, cover_hash = ?, updated_at = ?
-		WHERE id = ? AND status IN ('awaiting_upload', 'fetching', 'failed') AND cover_path IS NULL
+		WHERE id = ? AND status IN ('awaiting_upload', 'fetching', 'processing', 'failed') AND cover_path IS NULL
 	`);
 	const revokeShare = db.prepare<[string, string, string]>(`
 		UPDATE shares SET status = 'revoked', revoked_at = ?, updated_at = ?
@@ -689,8 +689,8 @@ export function createShareApi(options: ShareApiOptions) {
 	async function uploadCover(request: Request, id: string): Promise<Response> {
 		const row = findById.get({ id }) as ShareRow | undefined;
 		if (!row) return json({ error: 'not_found' }, 404);
-		// 代下期间也允许先上传封面，客户端不必等音频就绪。
-		if (row.status !== 'awaiting_upload' && row.status !== 'fetching' && row.status !== 'failed') {
+		// 代下很快会进入 processing；封面与音频解耦，处理完成前上传都该收下。
+		if (row.status !== 'awaiting_upload' && row.status !== 'fetching' && row.status !== 'processing' && row.status !== 'failed') {
 			return json({ error: 'cover_not_allowed' }, 409);
 		}
 
@@ -722,7 +722,8 @@ export function createShareApi(options: ShareApiOptions) {
 			}
 			const hash = createHash('sha256').update(bytes).digest('hex');
 			const current = findById.get({ id }) as ShareRow | undefined;
-			if (!current || (current.status !== 'awaiting_upload' && current.status !== 'fetching' && current.status !== 'failed')) {
+			if (!current || (current.status !== 'awaiting_upload' && current.status !== 'fetching' &&
+				current.status !== 'processing' && current.status !== 'failed')) {
 				return json({ error: 'cover_not_allowed' }, 409);
 			}
 			if (current.cover_hash) {
