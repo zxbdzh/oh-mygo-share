@@ -46,7 +46,8 @@ const remoteAudioTypes: Record<string, string> = {
 const remoteHeaderNames = new Set(['referer', 'user-agent', 'origin', 'accept', 'accept-language']);
 const maxRemoteHeaders = 8;
 const maxRemoteHeaderLength = 1024;
-const remoteFetchTimeoutMs = 5 * 60 * 1000;
+// 下载超时按整曲无损算；超时即回退客户端上传，不能让请求无限挂着。
+const remoteFetchTimeoutMs = 3 * 60 * 1000;
 const maxRemoteRedirects = 3;
 
 export type ShareMetadata = ShareStageSnapshot & {
@@ -554,9 +555,16 @@ export function createShareApi(options: ShareApiOptions) {
 			resetFetching.run(now().toISOString(), id);
 			return;
 		}
-		const admitted = await reserveJob(0);
-		if (admitted instanceof Response) {
-			// 忙或空间不足时不占住这次请求，直接交回客户端上传。
+		let admitted: { release: () => void; maxBytes: number };
+		try {
+			const reservation = await reserveJob(0);
+			if (reservation instanceof Response) {
+				// 忙或空间不足时不占住这次请求，直接交回客户端上传。
+				resetFetching.run(now().toISOString(), id);
+				return;
+			}
+			admitted = reservation;
+		} catch {
 			resetFetching.run(now().toISOString(), id);
 			return;
 		}
@@ -566,7 +574,7 @@ export function createShareApi(options: ShareApiOptions) {
 			setProcessing.run(now().toISOString(), id);
 			trackProcessing(processUpload(id, inputPath, mimeType, metadata).finally(admitted.release));
 		} catch {
-			// 直链过期、CDN 拒绝或地址校验不通过都不算最终失败，让客户端走上传兜底。
+			// 直链过期、CDN 拒绝、超时或地址校验不通过都不算最终失败，让客户端走上传兜底。
 			await rm(inputPath, { force: true }).catch(() => undefined);
 			resetFetching.run(now().toISOString(), id);
 			admitted.release();
@@ -580,29 +588,36 @@ export function createShareApi(options: ShareApiOptions) {
 		allowPrivate: boolean
 	): Promise<number> {
 		let current = new URL(audio.url);
-		for (let hop = 0; hop <= maxRemoteRedirects; hop++) {
-			// 每一跳都重新校验，重定向不能把请求带去内网地址。
-			await assertRemoteAddress(current, allowPrivate);
-			const response = await fetch(current, {
-				headers: audio.headers,
-				redirect: 'manual',
-				signal: AbortSignal.timeout(remoteFetchTimeoutMs)
-			});
-			if (response.status >= 300 && response.status < 400) {
-				const location = response.headers.get('location');
-				await response.body?.cancel().catch(() => undefined);
-				if (!location) throw new Error('audio_redirect_missing');
-				current = new URL(location, current);
-				continue;
+		// 整个下载（含重定向与读流）共用一个硬超时，避免慢连接一直占着 fetching 状态。
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), remoteFetchTimeoutMs);
+		try {
+			for (let hop = 0; hop <= maxRemoteRedirects; hop++) {
+				// 每一跳都重新校验，重定向不能把请求带去内网地址。
+				await assertRemoteAddress(current, allowPrivate);
+				const response = await fetch(current, {
+					headers: audio.headers,
+					redirect: 'manual',
+					signal: controller.signal
+				});
+				if (response.status >= 300 && response.status < 400) {
+					const location = response.headers.get('location');
+					await response.body?.cancel().catch(() => undefined);
+					if (!location) throw new Error('audio_redirect_missing');
+					current = new URL(location, current);
+					continue;
+				}
+				if (!response.ok || !response.body) throw new Error('audio_fetch_failed');
+				return await writeBoundedUpload(
+					response.body as unknown as ReadableStream<Uint8Array>,
+					destination,
+					maxBytes
+				);
 			}
-			if (!response.ok || !response.body) throw new Error('audio_fetch_failed');
-			return await writeBoundedUpload(
-				response.body as unknown as ReadableStream<Uint8Array>,
-				destination,
-				maxBytes
-			);
+			throw new Error('audio_redirect_limit');
+		} finally {
+			clearTimeout(timer);
 		}
-		throw new Error('audio_redirect_limit');
 	}
 
 	async function uploadAudio(request: Request, id: string): Promise<Response> {
