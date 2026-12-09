@@ -565,6 +565,7 @@ export function createShareApi(options: ShareApiOptions) {
 			const reservation = await reserveJob(0);
 			if (reservation instanceof Response) {
 				// 忙或空间不足时不占住这次请求，直接交回客户端上传。
+				console.error('share remote fetch skipped', id, reservation.status);
 				resetFetching.run(now().toISOString(), id);
 				return;
 			}
@@ -578,8 +579,10 @@ export function createShareApi(options: ShareApiOptions) {
 			if (bytes === 0) throw new Error('empty_audio');
 			setProcessing.run(now().toISOString(), id);
 			trackProcessing(processUpload(id, inputPath, mimeType, metadata).finally(admitted.release));
-		} catch {
+		} catch (error) {
 			// 直链过期、CDN 拒绝、超时或地址校验不通过都不算最终失败，让客户端走上传兜底。
+			// 只记录原因，不打印直链。
+			console.error('share remote fetch failed', id, error instanceof Error ? error.message : String(error));
 			await rm(inputPath, { force: true }).catch(() => undefined);
 			resetFetching.run(now().toISOString(), id);
 			admitted.release();
