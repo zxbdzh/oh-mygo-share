@@ -1126,4 +1126,36 @@ describe('remote audio download', () => {
 			server.close();
 		}
 	});
+
+	// 直链长时间没有数据时也要回退上传，不能把任务永久留在 fetching。
+	it('falls back when the download stalls', async () => {
+		const { server, port } = await serveAudio(() => {
+			// 故意不响应，让客户端等到 socket 空闲超时。
+		});
+		const api = createShareApi({
+			databasePath: join(directory, 'shares.sqlite'),
+			mediaDirectory: join(directory, 'media'),
+			adminToken: 'local-test-token',
+			allowPrivateAudioHosts: true,
+			remoteFetchTimeoutMs: 100,
+			mediaProcessor: async (sourcePath: string, outputPath: string) => {
+				await copyFile(sourcePath, outputPath);
+				return { mimeType: 'audio/mpeg', durationMs: 180_000 };
+			}
+		});
+		try {
+			const created = await createRemote(
+				api,
+				{ ...metadata, audioUrl: `http://127.0.0.1:${port}/song.mp3`, audioType: 'mp3' },
+				'remote-stall'
+			);
+			const share = await created.json();
+			const detail = await waitForStatus(api, share.id, 'awaiting_upload');
+			expect(detail.status).toBe('awaiting_upload');
+		} finally {
+			await api.close();
+			server.closeAllConnections();
+			server.close();
+		}
+	});
 });

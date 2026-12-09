@@ -1,5 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
+import { get as httpGet, type IncomingMessage } from 'node:http';
+import { get as httpsGet } from 'node:https';
 import { isIP } from 'node:net';
 import Database from 'better-sqlite3';
 import { constants, createReadStream, createWriteStream, mkdirSync } from 'node:fs';
@@ -47,7 +49,7 @@ const remoteHeaderNames = new Set(['referer', 'user-agent', 'origin', 'accept', 
 const maxRemoteHeaders = 8;
 const maxRemoteHeaderLength = 1024;
 // 下载超时按整曲无损算；超时即回退客户端上传，不能让请求无限挂着。
-const remoteFetchTimeoutMs = 3 * 60 * 1000;
+const defaultRemoteFetchTimeoutMs = 3 * 60 * 1000;
 const maxRemoteRedirects = 3;
 
 export type ShareMetadata = ShareStageSnapshot & {
@@ -90,6 +92,8 @@ export type ShareApiOptions = {
 	mediaProcessor?: MediaProcessor;
 	// 仅测试与本地联调允许 http 和私网地址；生产必须为 false 以挡住 SSRF。
 	allowPrivateAudioHosts?: boolean;
+	// 代下无数据的等待上限；测试可缩短。
+	remoteFetchTimeoutMs?: number;
 	now?: () => Date;
 };
 
@@ -280,6 +284,7 @@ export function createShareApi(options: ShareApiOptions) {
 	const maxUploadBytes = options.maxUploadBytes ?? defaultMaxUploadBytes;
 	const maxStorageBytes = options.maxStorageBytes ?? 10 * 1024 * 1024 * 1024;
 	const maxConcurrentJobs = options.maxConcurrentJobs ?? 2;
+	const remoteFetchTimeoutMs = options.remoteFetchTimeoutMs ?? defaultRemoteFetchTimeoutMs;
 	let admittedUploads = 0;
 	let reservedStorage = 0;
 	let admissionLock = Promise.resolve();
@@ -588,36 +593,44 @@ export function createShareApi(options: ShareApiOptions) {
 		allowPrivate: boolean
 	): Promise<number> {
 		let current = new URL(audio.url);
-		// 整个下载（含重定向与读流）共用一个硬超时，避免慢连接一直占着 fetching 状态。
-		const controller = new AbortController();
-		const timer = setTimeout(() => controller.abort(), remoteFetchTimeoutMs);
-		try {
-			for (let hop = 0; hop <= maxRemoteRedirects; hop++) {
-				// 每一跳都重新校验，重定向不能把请求带去内网地址。
-				await assertRemoteAddress(current, allowPrivate);
-				const response = await fetch(current, {
-					headers: audio.headers,
-					redirect: 'manual',
-					signal: controller.signal
-				});
-				if (response.status >= 300 && response.status < 400) {
-					const location = response.headers.get('location');
-					await response.body?.cancel().catch(() => undefined);
-					if (!location) throw new Error('audio_redirect_missing');
-					current = new URL(location, current);
-					continue;
-				}
-				if (!response.ok || !response.body) throw new Error('audio_fetch_failed');
-				return await writeBoundedUpload(
-					response.body as unknown as ReadableStream<Uint8Array>,
-					destination,
-					maxBytes
-				);
+		// 用 node:http(s) 而不是全局 fetch：SvelteKit 会在请求上下文里包装 fetch，
+		// 代下必须脱离请求生命周期，超时和中断才可靠。
+		const deadline = Date.now() + remoteFetchTimeoutMs;
+		for (let hop = 0; hop <= maxRemoteRedirects; hop++) {
+			// 每一跳都重新校验，重定向不能把请求带去内网地址。
+			await assertRemoteAddress(current, allowPrivate);
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) throw new Error('audio_fetch_timeout');
+			const response = await getRemote(current, audio.headers, remaining);
+			if (response.statusCode && response.statusCode >= 300 && response.statusCode < 400) {
+				const location = response.headers.location;
+				response.resume();
+				if (!location) throw new Error('audio_redirect_missing');
+				current = new URL(location, current);
+				continue;
 			}
-			throw new Error('audio_redirect_limit');
-		} finally {
-			clearTimeout(timer);
+			if (!response.statusCode || response.statusCode < 200 || response.statusCode >= 300) {
+				response.resume();
+				throw new Error('audio_fetch_failed');
+			}
+			return await writeBoundedUpload(
+				Readable.toWeb(response) as unknown as ReadableStream<Uint8Array>,
+				destination,
+				maxBytes
+			);
 		}
+		throw new Error('audio_redirect_limit');
+	}
+
+	// socket 空闲超时按无新数据计算，避免慢连接把代下任务一直挂在 fetching。
+	function getRemote(url: URL, headers: Record<string, string>, timeoutMs: number): Promise<IncomingMessage> {
+		return new Promise((resolve, reject) => {
+			const client = url.protocol === 'https:' ? httpsGet : httpGet;
+			const request = client(url, { headers, timeout: timeoutMs });
+			request.setTimeout(timeoutMs, () => request.destroy(new Error('audio_fetch_timeout')));
+			request.on('response', resolve);
+			request.on('error', reject);
+		});
 	}
 
 	async function uploadAudio(request: Request, id: string): Promise<Response> {
