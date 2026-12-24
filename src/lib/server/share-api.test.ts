@@ -1,5 +1,5 @@
 import { copyFile, mkdtemp, readdir, rm } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -58,6 +58,9 @@ describe('share management HTTP API', () => {
 		expect(created.status).toBe(201);
 		const share = await created.json();
 		expect(share.metadata).not.toHaveProperty('defaultView');
+		expect(created.headers.get('X-MyGo-Card-Layout')).toBeNull();
+		const status = await api.fetch(new Request(`http://share.test/api/shares/${share.id}`, { headers }));
+		expect(status.headers.get('X-MyGo-Card-Layout')).toBeNull();
 	});
 
 	// 有效舞台快照参与分享复用，并原样提供给听众；坏主题不能阻塞分享。
@@ -132,23 +135,271 @@ describe('share management HTTP API', () => {
 		}
 	});
 
-	// 模板名同时决定卡片和听歌页的视觉：桌面版 5 个、Android 端 10 个都必须被接受，其它值拒绝。
+	// 桌面模板及旧移动端标识继续可用；未知标识不能静默换成默认样式。
 	it('accepts every card template name and rejects unknown ones', async () => {
 		const headers = { authorization: 'Bearer local-test-token', 'content-type': 'application/json' };
 		const lookup = (template: string) => api.fetch(new Request('http://share.test/api/shares/reuse', {
 			method: 'POST', headers, body: JSON.stringify({ ...metadata, template })
 		}));
-		const templates = [
-			'minimal', 'cinema', 'vinyl', 'polaroid', 'ticket',
+		const desktop = [
+			'minimal', 'swiss', 'magazine', 'poster',
+			'vinyl', 'cd', 'polaroid', 'ticket', 'receipt', 'cassette',
+			'journal', 'note', 'walkman', 'tiles', 'retro', 'chat',
+			'cinema', 'cyber', 'story', 'ink', 'book', 'bamboo', 'dunhuang',
+		];
+		const mobile = [
 			'spotify', 'rushed', 'vertical', 'couplet', 'album-art', 'hypnotic', 'quote', 'messy', 'brat', 'player'
 		];
-		for (const template of templates) {
+		for (const template of [...desktop, ...mobile]) {
 			// 没有同快照的已发布分享时返回 204；能走到这一步就说明模板名通过了校验
 			expect((await lookup(template)).status, template).toBe(204);
+		}
+		const layout = {
+			version: 1,
+			variant: '',
+			palette: '',
+			font: '',
+			alignment: '',
+			textSize: '',
+			showTranslation: false
+		};
+		for (const template of desktop) {
+			const response = await api.fetch(new Request('http://share.test/api/shares/reuse', {
+				method: 'POST', headers,
+				body: JSON.stringify({ ...metadata, template, cardLayout: layout })
+			}));
+			expect(response.status, template).toBe(204);
+			expect(response.headers.get('X-MyGo-Card-Layout')).toBe('1');
+		}
+		for (const [template, variant] of [['note', 'sticker'], ['retro', 'pixel'], ['chat', 'mint'], ['chat', 'night'], ['chat', 'pop'], ['chat', 'mono']]) {
+			const response = await api.fetch(new Request('http://share.test/api/shares/reuse', {
+				method: 'POST', headers,
+				body: JSON.stringify({ ...metadata, template, cardLayout: { ...layout, variant } })
+			}));
+			expect(response.status, `${template}:${variant}`).toBe(204);
+			expect(response.headers.get('X-MyGo-Card-Layout')).toBe('1');
 		}
 		const invalid = await lookup('unknown');
 		expect(invalid.status).toBe(400);
 		expect(await invalid.json()).toEqual({ error: 'invalid_metadata', field: 'template' });
+	});
+
+	it('rejects illegal card layout fields, variant ownership, row references and grapheme splits', async () => {
+		const headers = { authorization: 'Bearer local-test-token', 'content-type': 'application/json' };
+		const layout = {
+			version: 1,
+			variant: '',
+			palette: '',
+			font: '',
+			alignment: '',
+			textSize: '',
+			showTranslation: true
+		};
+		const valid = {
+			...metadata,
+			lyrics: [{ text: 'ábc', atMs: 1000, endMs: 2000 }],
+			selectedLineIndexes: [0],
+			cardLayout: layout
+		};
+		const invalid: Array<[Record<string, unknown>, string]> = [
+			// 旧移动端模板可以照常分享，但不能确认网页无法呈现的新版排版。
+			[{ ...valid, template: 'vertical' }, 'cardLayout.variant'],
+			[{ ...valid, template: 'vinyl', cardLayout: { ...layout, variant: 'sticker' } }, 'cardLayout.variant'],
+			[{ ...valid, cardLayout: { ...layout, privateText: 'must not persist' } }, 'cardLayout'],
+			[{ ...valid, cardLayout: { ...layout, highlight: 1 } }, 'cardLayout.highlight'],
+			[{ ...valid, cardLayout: { ...layout, breaks: [{ line: 1, positions: [1] }] } }, 'cardLayout.breaks'],
+			[{ ...valid, cardLayout: { ...layout, breaks: [{ line: 0, positions: [3, 2] }] } }, 'cardLayout.breaks'],
+			[{ ...valid, cardLayout: { ...layout, breaks: [{ line: 0, positions: [1] }] } }, 'cardLayout.breaks'],
+			[{ ...valid, privateText: 'must not persist' }, 'privateText']
+		];
+		for (const [body, field] of invalid) {
+			for (const endpoint of ['shares/reuse', 'shares']) {
+				const response = await api.fetch(new Request('http://share.test/api/' + endpoint, {
+					method: 'POST', headers: { ...headers, 'idempotency-key': 'invalid-layout' }, body: JSON.stringify(body)
+				}));
+				expect(response.status).toBe(400);
+				expect(await response.json()).toEqual({ error: 'invalid_metadata', field });
+			}
+		}
+	});
+
+	it('confirms card layout capability and remaps only the public clip card lines', async () => {
+		await api.close();
+		api = createShareApi({
+			databasePath: join(directory, 'shares.sqlite'), mediaDirectory: join(directory, 'media'),
+			adminToken: 'local-test-token',
+			mediaProcessor: async (source, output) => {
+				await copyFile(source, output);
+				return { mimeType: 'audio/mpeg', durationMs: 3000 };
+			}
+		});
+		const headers = { authorization: 'Bearer local-test-token', 'content-type': 'application/json' };
+		const body = {
+			...metadata,
+			template: 'note',
+			mode: 'clip',
+			durationMs: 10_000,
+			clipStartMs: 2000,
+			clipEndMs: 5000,
+			lyrics: [
+				{ text: 'Outside before', atMs: 0, endMs: 1000 },
+				{ text: 'Outside too', atMs: 1000, endMs: 2000 },
+				{ text: 'hello world', translation: 'hidden translation', atMs: 2500, endMs: 3000 },
+				{ text: 'middle', atMs: 3000, endMs: 3500 },
+				{ text: 'next', atMs: 3500, endMs: 4000 },
+				{ text: 'hello world', atMs: 4000, endMs: 4500 },
+				{ text: 'Outside after', atMs: 6000, endMs: 7000 }
+			],
+			selectedLineIndexes: [2, 5],
+			cardLayout: {
+				version: 1,
+				variant: 'sticker',
+				palette: 'light',
+				font: 'serif',
+				alignment: 'left',
+				textSize: 'large',
+				showTranslation: false,
+				highlight: 5,
+				breaks: [{ line: 5, positions: [5] }]
+			}
+		};
+		const lookup = (snapshot: unknown) => api.fetch(new Request('http://share.test/api/shares/reuse', {
+			method: 'POST', headers, body: JSON.stringify(snapshot)
+		}));
+		const noMatch = await lookup(body);
+		expect(noMatch.status).toBe(204);
+		expect(noMatch.headers.get('X-MyGo-Card-Layout')).toBe('1');
+		const created = await api.fetch(new Request('http://share.test/api/shares', {
+			method: 'POST', headers: { ...headers, 'idempotency-key': 'card-layout-clip' }, body: JSON.stringify(body)
+		}));
+		expect(created.status).toBe(201);
+		expect(created.headers.get('X-MyGo-Card-Layout')).toBe('1');
+		const share = await created.json();
+		const reordered = await api.fetch(new Request('http://share.test/api/shares', {
+			method: 'POST', headers: { ...headers, 'idempotency-key': 'card-layout-clip' },
+			body: JSON.stringify({ ...body, selectedLineIndexes: [5, 2] })
+		}));
+		expect(reordered.status).toBe(200);
+		const conflict = await api.fetch(new Request('http://share.test/api/shares', {
+			method: 'POST', headers: { ...headers, 'idempotency-key': 'card-layout-clip' },
+			body: JSON.stringify({ ...body, cardLayout: { ...body.cardLayout, variant: '' } })
+		}));
+		expect(conflict.status).toBe(409);
+		await api.fetch(new Request(`http://share.test/api/shares/${share.id}/audio`, {
+			method: 'PUT', headers: { ...headers, 'content-type': 'audio/mpeg' }, body: new Uint8Array([1, 2, 3, 4])
+		}));
+		let detail: { url?: string; status?: string } = {};
+		await expect.poll(async () => {
+			const response = await api.fetch(new Request(`http://share.test/api/shares/${share.id}`, { headers }));
+			expect(response.headers.get('X-MyGo-Card-Layout')).toBe('1');
+			detail = await response.json();
+			return detail.status;
+		}).toBe('ready');
+		await api.close();
+		api = createShareApi({
+			databasePath: join(directory, 'shares.sqlite'), mediaDirectory: join(directory, 'media'),
+			adminToken: 'local-test-token',
+			mediaProcessor: async (source, output) => {
+				await copyFile(source, output);
+				return { mimeType: 'audio/mpeg', durationMs: 3000 };
+			}
+		});
+		const restored = await api.fetch(new Request(`http://share.test/api/shares/${share.id}`, { headers }));
+		expect(restored.headers.get('X-MyGo-Card-Layout')).toBe('1');
+		detail = await restored.json();
+		expect(detail.status).toBe('ready');
+		const reused = await lookup(body);
+		expect(reused.status).toBe(200);
+		expect(reused.headers.get('X-MyGo-Card-Layout')).toBe('1');
+		// 私人寄语没有线上字段，B 仍取 A；改重点、样式或断行则不得复用。
+		expect(await reused.json()).toMatchObject({ id: share.id, url: detail.url });
+		for (const edit of [{ highlight: 2 }, { showTranslation: true }, { font: '' }]) {
+			expect((await lookup({ ...body, cardLayout: { ...body.cardLayout, ...edit } })).status).toBe(204);
+		}
+		expect((await lookup({ ...body, cardSquare: true })).status).toBe(204);
+		expect((await lookup({ ...body, cardLayout: { ...body.cardLayout, variant: '' } })).status).toBe(204);
+		const token = new URL(detail.url!).pathname.split('/').at(-1);
+		const publicResponse = await api.fetch(new Request(`http://share.test/api/public/${token}`));
+		expect(publicResponse.headers.get('X-MyGo-Card-Layout')).toBe('1');
+		const published = await publicResponse.json();
+		expect(published).toMatchObject({
+			template: 'note',
+			cardSquare: false,
+			cardLayout: { ...body.cardLayout, highlight: 3, breaks: [{ line: 3, positions: [5] }] },
+			lyrics: [
+				{ text: 'hello world', atMs: 500, endMs: 1000, selected: true },
+				{ text: 'middle', atMs: 1000 },
+				{ text: 'next', atMs: 1500 },
+				{ text: 'hello world', atMs: 2000, endMs: 2500, selected: true }
+			]
+		});
+		expect(published.lyrics).toHaveLength(4);
+		expect(published).not.toHaveProperty('selectedLineIndexes');
+		expect(published).not.toHaveProperty('clipStartMs');
+		expect(JSON.stringify(published)).not.toContain('Outside before');
+		expect(JSON.stringify(published)).not.toContain('Outside after');
+
+		const revised = { ...body, cardLayout: { ...body.cardLayout, breaks: [{ line: 5, positions: [6] }] } };
+		const urls = new Set([detail.url]);
+		// C 仅改断行，F 再挪起点；每次都重新读取 A，防止服务原地改写先前的分享。
+		for (const snapshot of [revised, { ...revised, clipStartMs: 2250 }]) {
+			expect((await lookup(snapshot)).status).toBe(204);
+			const created = await api.fetch(new Request('http://share.test/api/shares', {
+				method: 'POST', headers: { ...headers, 'idempotency-key': 'revision-' + snapshot.clipStartMs },
+				body: JSON.stringify(snapshot)
+			}));
+			expect(created.status).toBe(201);
+			const { id } = await created.json();
+			await api.fetch(new Request(`http://share.test/api/shares/${id}/audio`, {
+				method: 'PUT', headers: { ...headers, 'content-type': 'audio/mpeg' }, body: new Uint8Array([1, 2, 3, 4])
+			}));
+			await expect.poll(async () => (await lookup(snapshot)).status).toBe(200);
+			const { url } = await (await lookup(snapshot)).json();
+			expect(urls.has(url)).toBe(false);
+			urls.add(url);
+			const publicURL = 'http://share.test/api/public/' + new URL(url).pathname.split('/').at(-1);
+			const next = await (await api.fetch(new Request(publicURL))).json();
+			expect(next.cardLayout).toMatchObject({ highlight: 3, breaks: [{ line: 3, positions: [6] }] });
+			expect(next.lyrics[3]).toMatchObject({ text: 'hello world', atMs: 4000 - snapshot.clipStartMs });
+			expect(await (await api.fetch(new Request('http://share.test/api/public/' + token))).json()).toEqual(published);
+		}
+	});
+
+	it('validates clip fades and includes them in the idempotency snapshot', async () => {
+		const headers = { authorization: 'Bearer local-test-token', 'content-type': 'application/json' };
+		const clip = {
+			...metadata,
+			mode: 'clip',
+			durationMs: 5000,
+			clipStartMs: 0,
+			clipEndMs: 3000,
+			lyrics: [{ text: 'Selected line', atMs: 500, endMs: 1500 }],
+			selectedLineIndexes: [0]
+		};
+		const lookup = (body: unknown) => api.fetch(new Request('http://share.test/api/shares/reuse', {
+			method: 'POST', headers, body: JSON.stringify(body)
+		}));
+		for (const [patch, field] of [
+			[{ fadeInMs: 3001 }, 'fadeInMs'],
+			[{ fadeOutMs: -1 }, 'fadeOutMs'],
+			[{ fadeInMs: 2000, fadeOutMs: 1001 }, 'fadeInMs'],
+			[{ mode: 'full', clipStartMs: undefined, clipEndMs: undefined, fadeInMs: 1 }, 'fadeInMs']
+		] as const) {
+			const response = await lookup({ ...clip, ...patch });
+			expect(response.status).toBe(400);
+			expect((await response.json()).field).toBe(field);
+		}
+		const valid = { ...clip, fadeInMs: 1500, fadeOutMs: 1500 };
+		const response = await api.fetch(new Request('http://share.test/api/shares', {
+			method: 'POST', headers: { ...headers, 'idempotency-key': 'fade-snapshot-1' }, body: JSON.stringify(valid)
+		}));
+		expect(response.status).toBe(201);
+		expect((await response.json()).metadata).toMatchObject({ fadeInMs: 1500, fadeOutMs: 1500 });
+		const conflict = await api.fetch(new Request('http://share.test/api/shares', {
+			method: 'POST', headers: { ...headers, 'idempotency-key': 'fade-snapshot-1' },
+			body: JSON.stringify({ ...valid, fadeInMs: 1499 })
+		}));
+		expect(conflict.status).toBe(409);
 	});
 
 	it('reuses an identical published snapshot without renewing or opening it', async () => {
@@ -334,9 +585,11 @@ describe('share management HTTP API', () => {
 			}
 		});
 		const clip = {
-			...metadata, mode: 'clip', clipStartMs: 2100, clipEndMs: 5100, selectedLineIndexes: [1],
+			...metadata, mode: 'clip', clipStartMs: 2100, clipEndMs: 5100, selectedLineIndexes: [0, 1],
+			cardLayout: { version: 1, variant: '', palette: '', font: '', alignment: '', textSize: '', showTranslation: true,
+				highlight: 0, breaks: [{ line: 0, positions: [7, 16] }] },
 			lyrics: [
-				{ text: 'A crossing line', atMs: 1000, endMs: 3500, words: [
+				{ text: 'outside crossing inside', translation: 'do not expose', atMs: 1000, endMs: 3500, words: [
 					{ text: 'outside ', startMs: 1200, endMs: 1800 },
 					{ text: 'crossing ', startMs: 1900, endMs: 2300 },
 					{ text: 'inside', startMs: 3100, endMs: 3400 }
@@ -357,6 +610,10 @@ describe('share management HTTP API', () => {
 		}).toBe('ready');
 		const token = new URL(detail.url!).pathname.split('/').at(-1);
 		const published = await (await api.fetch(new Request(`http://share.test/api/public/${token}`))).json();
+		expect(published.lyrics[0].text).toBe('crossing inside');
+		expect(published.lyrics[0]).not.toHaveProperty('translation');
+		expect(published.cardLayout).toMatchObject({ highlight: 0, breaks: [{ line: 0, positions: [8] }] });
+		expect(JSON.stringify(published)).not.toContain('outside ');
 		expect(published.lyrics[0].words).toEqual([
 			{ text: 'crossing ', startMs: 0, endMs: 200 }, { text: 'inside', startMs: 1000, endMs: 1300 }
 		]);
@@ -862,6 +1119,15 @@ describe('share management HTTP API', () => {
 			expect((await extended.json()).expiresAt).toBe('2026-11-17T23:00:00.000Z');
 
 			currentTime = new Date('2026-11-17T23:00:00.000Z');
+			// 清理器尚未运行时，重发原键也不能拿到已到期的 URL。
+			const replay = await expiryApi.fetch(new Request('http://share.test/api/shares', {
+				method: 'POST', headers: { authorization: 'Bearer local-test-token', 'content-type': 'application/json',
+					'idempotency-key': 'expiry-request-1' }, body: JSON.stringify(metadata)
+			}));
+			expect(replay.status).toBe(200);
+			const expired = await replay.json();
+			expect(expired.status).toBe('expired');
+			expect(expired).not.toHaveProperty('url');
 			const lateOpen = await expiryApi.fetch(
 				new Request(`http://share.test/api/public/${token}/open`, { method: 'POST' })
 			);
@@ -1009,7 +1275,7 @@ describe('remote audio download', () => {
 		return { status: 'timeout' };
 	};
 
-	const serveAudio = async (handler: Parameters<typeof createServer>[0]) => {
+	const serveAudio = async (handler: RequestListener) => {
 		const server = createServer(handler);
 		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
 		const { port } = server.address() as AddressInfo;

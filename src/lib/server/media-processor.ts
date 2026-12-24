@@ -70,6 +70,12 @@ export const processMediaFile: MediaProcessor = async (inputPath, outputPath, me
 		throw new Error('clip_range_mismatch');
 	}
 
+	const fades = [];
+	if (metadata.fadeInMs) fades.push(`afade=t=in:st=0:d=${seconds(metadata.fadeInMs)}`);
+	if (metadata.fadeOutMs) {
+		const start = endMs - startMs - metadata.fadeOutMs;
+		fades.push(`afade=t=out:st=${seconds(start)}:d=${seconds(metadata.fadeOutMs)}`);
+	}
 	await execute(
 		process.env.FFMPEG_PATH ?? 'ffmpeg',
 		[
@@ -83,6 +89,7 @@ export const processMediaFile: MediaProcessor = async (inputPath, outputPath, me
 			inputPath,
 			'-t',
 			seconds(endMs - startMs),
+			...(fades.length ? ['-af', fades.join(',')] : []),
 			'-map',
 			'0:a:0',
 			'-vn',

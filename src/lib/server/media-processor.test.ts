@@ -64,6 +64,10 @@ describe('media processing', () => {
 			const firstByte = Math.round(metadata.clipStartMs! * 44.1) * 2;
 			const lastByte = Math.round(metadata.clipEndMs! * 44.1) * 2;
 			expect(cropped.stdout).toEqual(original.stdout.subarray(firstByte, lastByte));
+			const faded = join(directory, 'faded.wav');
+			const fadedResult = await processMediaFile(source, faded, { ...metadata, fadeInMs: 20, fadeOutMs: 20 }, 'audio/wav');
+			expect(fadedResult.durationMs).toBe(result.durationMs);
+			expect((await pcm(faded)).stdout).not.toEqual(cropped.stdout);
 		} finally {
 			await rm(directory, { recursive: true, force: true });
 		}

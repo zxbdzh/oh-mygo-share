@@ -10,8 +10,8 @@ import { dirname, join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { processMediaFile, warmMediaProbe } from './media-processor';
-import type { ShareHotComment, ShareLyricWord, ShareStagePalette, ShareStageSnapshot, ShareStageTheme, ShareStageTuning, ShareTemplate } from '../types';
-import { SHARE_TEMPLATES } from '../types';
+import type { ShareCardLayout, ShareHotComment, ShareLyricWord, ShareStagePalette, ShareStageSnapshot, ShareStageTheme, ShareStageTuning, ShareTemplate } from '../types';
+import { SHARE_TEMPLATES, supportsCardVariant } from '../types';
 import { SHARED_STAGE_STYLES } from '../shared-stage-styles';
 
 const templates = new Set<string>(SHARE_TEMPLATES);
@@ -46,6 +46,18 @@ const remoteAudioTypes: Record<string, string> = {
 };
 // 直链只需要这几个取流头；账号 Cookie、Authorization 等凭据永远不接收。
 const remoteHeaderNames = new Set(['referer', 'user-agent', 'origin', 'accept', 'accept-language']);
+// 根字段沿用既有协议；defaultView 只为旧客户端兼容接收，仍不进入快照。
+const metadataFields = new Set([
+	'title', 'artists', 'sourceId', 'accountId', 'trackId', 'playbackId', 'quality',
+	'template', 'cardSquare', 'cardLayout', 'mode', 'durationMs', 'lyrics', 'selectedLineIndexes',
+	'hotComments', 'clipStartMs', 'clipEndMs', 'fadeInMs', 'fadeOutMs', 'sourceUrl', 'coverHash',
+	'stageStyle', 'stageAppearance', 'stageTheme', 'stageBg', 'stageTuning', 'stageBgTuning',
+	'audioUrl', 'audioType', 'audioHeaders', 'defaultView'
+]);
+const cardLayoutFields = new Set([
+	'version', 'variant', 'palette', 'font', 'alignment', 'textSize', 'showTranslation', 'highlight', 'breaks'
+]);
+const graphemeSegmenter = new Intl.Segmenter('und', { granularity: 'grapheme' });
 const maxRemoteHeaders = 8;
 const maxRemoteHeaderLength = 1024;
 // 下载超时按整曲无损算；超时即回退客户端上传，不能让请求无限挂着。
@@ -62,6 +74,7 @@ export type ShareMetadata = ShareStageSnapshot & {
 	quality: 'standard' | 'high' | 'lossless';
 	template: ShareTemplate;
 	cardSquare: boolean;
+	cardLayout?: ShareCardLayout;
 	mode: 'full' | 'clip';
 	durationMs: number;
 	lyrics: Array<{
@@ -76,6 +89,8 @@ export type ShareMetadata = ShareStageSnapshot & {
 	hotComments?: ShareHotComment[];
 	clipStartMs?: number;
 	clipEndMs?: number;
+	fadeInMs?: number;
+	fadeOutMs?: number;
 	sourceUrl?: string;
 	coverHash?: string;
 };
@@ -385,7 +400,9 @@ export function createShareApi(options: ShareApiOptions) {
 		const hash = createHash('sha256').update(JSON.stringify(parsed.value)).digest('hex');
 		// 复用只查询完整快照，不算一次听歌访问，也不延长原分享有效期。
 		const row = findReusableShare.get(hash, now().toISOString()) as ShareRow | undefined;
-		return row ? json(shareDetails(row, publicOrigin), 200) : new Response(null, { status: 204 });
+		return row
+			? json(shareDetails(row, publicOrigin), 200, cardLayoutHeaders(JSON.parse(row.metadata_json)))
+			: new Response(null, { status: 204, headers: { 'cache-control': 'no-store', ...cardLayoutHeaders(parsed.value) } });
 	}
 
 	async function createShare(request: Request): Promise<Response> {
@@ -438,7 +455,7 @@ export function createShareApi(options: ShareApiOptions) {
 				return json(
 					{ id, status, metadata: parsed.value },
 					201,
-					{ location: `/api/shares/${id}` }
+					{ location: `/api/shares/${id}`, ...cardLayoutHeaders(parsed.value) }
 				);
 			}).immediate();
 
@@ -449,17 +466,16 @@ export function createShareApi(options: ShareApiOptions) {
 				return outcome;
 			}
 			if (outcome.kind === 'conflict') return json({ error: 'idempotency_conflict' }, 409);
-			if (outcome.row.status === 'ready') {
-				const readyShare = findById.get({ id: outcome.row.id }) as ShareRow | undefined;
-				if (readyShare) return json(shareDetails(readyShare, publicOrigin), 200);
-			}
+			// 幂等回放也要在清理器运行前拦住刚过期的链接。
+			if (outcome.row.status === 'ready') return getShare(outcome.row.id);
 			return json(
 				{
 					id: outcome.row.id,
 					status: outcome.row.status,
 					metadata: JSON.parse(outcome.row.metadata_json)
 				},
-				200
+				200,
+				cardLayoutHeaders(JSON.parse(outcome.row.metadata_json))
 			);
 	}
 
@@ -470,7 +486,9 @@ export function createShareApi(options: ShareApiOptions) {
 			row.status = 'expired';
 			scheduleCleanup();
 		}
-		return row ? json(shareDetails(row, publicOrigin), 200) : json({ error: 'not_found' }, 404);
+		return row
+			? json(shareDetails(row, publicOrigin), 200, cardLayoutHeaders(JSON.parse(row.metadata_json)))
+			: json({ error: 'not_found' }, 404);
 	}
 
 	function getShares(url: URL): Response {
@@ -823,35 +841,32 @@ export function createShareApi(options: ShareApiOptions) {
 
 		const metadata = JSON.parse(row.metadata_json) as ShareMetadata;
 		const selected = new Set(metadata.selectedLineIndexes);
-		const lyrics =
-			metadata.mode === 'clip'
-				? metadata.lyrics
-						.map((line, index) => ({ line, index }))
-						.filter(
-							({ line }) =>
-								(line.stageEndMs ?? line.endMs) > (metadata.clipStartMs ?? 0) && line.atMs < (metadata.clipEndMs ?? 0)
-						)
-						.map(({ line, index }) => ({
-							text: line.text,
-							...(line.translation ? { translation: line.translation } : {}),
-							atMs: Math.max(0, line.atMs - (metadata.clipStartMs ?? 0)),
-							endMs: Math.min(metadata.clipEndMs ?? line.endMs, line.endMs) - (metadata.clipStartMs ?? 0),
-							...(line.stageEndMs !== undefined ? { stageEndMs: Math.min(metadata.clipEndMs!, line.stageEndMs) - metadata.clipStartMs! } : {}),
-							...(line.words ? {
-								words: line.words
-									.filter((word) => word.endMs > metadata.clipStartMs! && word.startMs < metadata.clipEndMs!)
-									.map((word) => ({
-										text: word.text,
-										startMs: Math.max(word.startMs, metadata.clipStartMs!) - metadata.clipStartMs!,
-										endMs: Math.min(word.endMs, metadata.clipEndMs!) - metadata.clipStartMs!
-									}))
-							} : {}),
-							selected: selected.has(index)
-						}))
-				: metadata.lyrics.map((line, index) => ({
-						...line,
-						selected: selected.has(index)
-					}));
+		const sourceLyrics = metadata.lyrics.flatMap((source, index) => {
+			const clipped = metadata.mode === 'clip'
+				? clipLyric(source, metadata.clipStartMs!, metadata.clipEndMs!)
+				: { line: source, offset: 0 };
+			return clipped ? [{ ...clipped, index }] : [];
+		});
+		const publicIndex = new Map(sourceLyrics.map(({ index }, position) => [index, position]));
+		const lyrics = sourceLyrics.map(({ line, index }) => ({
+			...line,
+			selected: selected.has(index)
+		}));
+		const cardLayout = metadata.cardLayout && {
+			...metadata.cardLayout,
+			...(metadata.cardLayout.highlight === undefined ? {} : { highlight: publicIndex.get(metadata.cardLayout.highlight) }),
+			...(metadata.cardLayout.breaks === undefined ? {} : {
+				breaks: metadata.cardLayout.breaks.flatMap(({ line, positions }) => {
+					const index = publicIndex.get(line);
+					if (index === undefined) return [];
+					const { line: lyric, offset } = sourceLyrics[index];
+					if (offset === null) return [];
+					const length = [...lyric.text.replace(/[\r\n\u2028\u2029]/g, '')].length;
+					const visible = positions.map(at => at - offset).filter(at => at > 0 && at < length);
+					return visible.length ? [{ line: index, positions: visible }] : [];
+				})
+			})
+		};
 
 		return json({
 			token,
@@ -859,6 +874,7 @@ export function createShareApi(options: ShareApiOptions) {
 			artists: metadata.artists,
 			template: metadata.template,
 			cardSquare: metadata.cardSquare,
+			...(cardLayout ? { cardLayout } : {}),
 			...parseStageSnapshot(metadata),
 			mode: metadata.mode,
 			durationMs: row.duration_ms,
@@ -869,7 +885,7 @@ export function createShareApi(options: ShareApiOptions) {
 			audioUrl: `/api/public/${token}/audio`,
 			expiresAt: row.expires_at,
 			available: true
-		}, 200);
+		}, 200, cardLayoutHeaders(metadata));
 	}
 
 	function openPublicShare(token: string): Response {
@@ -1351,6 +1367,8 @@ function parseMetadata(
 	value: unknown
 ): { ok: true; value: ShareMetadata; audio?: RemoteAudio } | { ok: false; field: string } {
 	if (!isRecord(value)) return { ok: false, field: 'body' };
+	const unknownField = Object.keys(value).find((field) => !metadataFields.has(field));
+	if (unknownField) return { ok: false, field: unknownField };
 	const title = boundedText(value.title, 500);
 	const artists =
 		typeof value.artists === 'string' && value.artists.length <= 1000 ? value.artists.trim() : null;
@@ -1445,6 +1463,7 @@ function parseMetadata(
 		seen.add(index);
 		selectedLineIndexes.push(index);
 	}
+	selectedLineIndexes.sort((left, right) => left - right);
 
 	let hotComments: ShareHotComment[] | undefined;
 	if (value.hotComments !== undefined) {
@@ -1471,6 +1490,24 @@ function parseMetadata(
 		clipEndMs = value.clipEndMs;
 	} else if (value.clipStartMs !== undefined || value.clipEndMs !== undefined) {
 		return { ok: false, field: 'clipRange' };
+	}
+	let fadeInMs: number | undefined;
+	let fadeOutMs: number | undefined;
+	if (mode === 'clip') {
+		if (value.fadeInMs !== undefined && !isIntegerInRange(value.fadeInMs, 0, 3000)) return { ok: false, field: 'fadeInMs' };
+		if (value.fadeOutMs !== undefined && !isIntegerInRange(value.fadeOutMs, 0, 3000)) return { ok: false, field: 'fadeOutMs' };
+		if ((value.fadeInMs ?? 0) + (value.fadeOutMs ?? 0) > clipEndMs! - clipStartMs!) return { ok: false, field: 'fadeInMs' };
+		if (value.fadeInMs) fadeInMs = value.fadeInMs;
+		if (value.fadeOutMs) fadeOutMs = value.fadeOutMs;
+	} else if (value.fadeInMs !== undefined || value.fadeOutMs !== undefined) {
+		return { ok: false, field: 'fadeInMs' };
+	}
+
+	let cardLayout: ShareCardLayout | undefined;
+	if (value.cardLayout !== undefined) {
+		const parsedLayout = parseCardLayout(value.cardLayout, template as ShareTemplate, lyrics, selectedLineIndexes, clipStartMs, clipEndMs);
+		if (!parsedLayout.ok) return { ok: false, field: parsedLayout.field };
+		cardLayout = parsedLayout.value;
 	}
 
 	let sourceUrl: string | undefined;
@@ -1543,15 +1580,139 @@ function parseMetadata(
 			cardSquare,
 			...parseStageSnapshot(value),
 			mode,
+			...(cardLayout ? { cardLayout } : {}),
 			durationMs,
 			lyrics,
 			selectedLineIndexes,
 			...(hotComments?.length ? { hotComments } : {}),
 			...(clipStartMs === undefined ? {} : { clipStartMs, clipEndMs }),
+			...(fadeInMs === undefined ? {} : { fadeInMs }),
+			...(fadeOutMs === undefined ? {} : { fadeOutMs }),
 			...(sourceUrl ? { sourceUrl } : {}),
 			...(coverHash ? { coverHash } : {})
 		},
 		...(audio ? { audio } : {})
+	};
+}
+
+type SourceLine = ShareMetadata['lyrics'][number];
+
+// 校验与公开读取共用同一半开区间；不可把间奏或两个词之间的空档当成选中的歌词。
+function lineInClip(line: SourceLine, start: number, end: number): boolean {
+	return (line.stageEndMs ?? line.endMs) > start && line.atMs < end &&
+		(!line.words?.length || line.words.some(w => w.endMs > start && w.startMs < end));
+}
+
+function clipLyric(source: SourceLine, start: number, end: number) {
+	if (!lineInClip(source, start, end)) return null;
+	const line: SourceLine = {
+		...source,
+		atMs: Math.max(0, source.atMs - start),
+		endMs: Math.min(end, source.endMs) - start
+	};
+	if (source.stageEndMs !== undefined) line.stageEndMs = Math.min(end, source.stageEndMs) - start;
+	let offset: number | null = 0;
+	if (source.words?.length) {
+		const kept = source.words.filter(w => w.endMs > start && w.startMs < end);
+		line.words = kept.map(w => ({
+			text: w.text, startMs: Math.max(0, w.startMs - start), endMs: Math.min(w.endMs, end) - start
+		}));
+		if (kept.length !== source.words.length || source.atMs < start || (source.stageEndMs ?? source.endMs) > end) {
+			// 截去的词不能从整句或整行译文中再次出现。只在能逐字对齐时迁移原断点。
+			delete line.translation;
+			const joined = kept.map(w => w.text).join('');
+			line.text = joined.trim();
+			const before = source.words.slice(0, source.words.indexOf(kept[0])).map(w => w.text).join('');
+			const original = source.words.map(w => w.text).join('');
+			const prefix = before + joined.slice(0, joined.length - joined.trimStart().length);
+			offset = original.trim() === source.text && original.startsWith(joined, before.length)
+				? [...prefix.trimStart().replace(/[\r\n\u2028\u2029]/g, '')].length : null;
+		}
+	}
+	return { line, offset };
+}
+function parseCardLayout(
+	value: unknown,
+	template: ShareTemplate,
+	lyrics: ShareMetadata['lyrics'],
+	selectedLineIndexes: number[],
+	clipStartMs?: number,
+	clipEndMs?: number
+): { ok: true; value: ShareCardLayout } | { ok: false; field: string } {
+	if (!isRecord(value) || Object.keys(value).some((field) => !cardLayoutFields.has(field))) {
+		return { ok: false, field: 'cardLayout' };
+	}
+	if (value.version !== 1) return { ok: false, field: 'cardLayout.version' };
+	if (typeof value.variant !== 'string' || !supportsCardVariant(template, value.variant)) return { ok: false, field: 'cardLayout.variant' };
+	if (value.palette !== '' && value.palette !== 'light' && value.palette !== 'dark' && value.palette !== 'monochrome') {
+		return { ok: false, field: 'cardLayout.palette' };
+	}
+	if (value.font !== '' && value.font !== 'serif') return { ok: false, field: 'cardLayout.font' };
+	if (value.alignment !== '' && value.alignment !== 'left') return { ok: false, field: 'cardLayout.alignment' };
+	if (value.textSize !== '' && value.textSize !== 'small' && value.textSize !== 'large') {
+		return { ok: false, field: 'cardLayout.textSize' };
+	}
+	if (typeof value.showTranslation !== 'boolean') return { ok: false, field: 'cardLayout.showTranslation' };
+
+	const selected = new Set(selectedLineIndexes);
+	const inClip = (index: number) => clipStartMs === undefined ||
+		lineInClip(lyrics[index], clipStartMs, clipEndMs!);
+	if (clipStartMs !== undefined && selectedLineIndexes.some((index) => !inClip(index))) {
+		return { ok: false, field: 'selectedLineIndexes' };
+	}
+	let highlight: number | undefined;
+	if (value.highlight !== undefined) {
+		if (!isIntegerInRange(value.highlight, 0, lyrics.length - 1) || !selected.has(value.highlight) || !inClip(value.highlight)) {
+			return { ok: false, field: 'cardLayout.highlight' };
+		}
+		highlight = value.highlight;
+	}
+
+	let breaks: ShareCardLayout['breaks'];
+	if (value.breaks !== undefined) {
+		if (!Array.isArray(value.breaks) || value.breaks.length > lyrics.length) return { ok: false, field: 'cardLayout.breaks' };
+		breaks = [];
+		const seenLines = new Set<number>();
+		for (const entry of value.breaks) {
+			if (!isRecord(entry) || Object.keys(entry).some((field) => field !== 'line' && field !== 'positions') ||
+				!isIntegerInRange(entry.line, 0, lyrics.length - 1) || !selected.has(entry.line) || !inClip(entry.line) ||
+				seenLines.has(entry.line) || !Array.isArray(entry.positions)) {
+				return { ok: false, field: 'cardLayout.breaks' };
+			}
+			seenLines.add(entry.line);
+			const text = lyrics[entry.line].text.replace(/\r\n|[\r\n\u2028\u2029]/g, '');
+			const codePoints = [...text];
+			const boundaries = new Set<number>([0]);
+			let offset = 0;
+			for (const segment of graphemeSegmenter.segment(text)) {
+				offset += [...segment.segment].length;
+				boundaries.add(offset);
+			}
+			let previous = 0;
+			for (const position of entry.positions) {
+				if (!isIntegerInRange(position, 1, codePoints.length - 1) || position <= previous || !boundaries.has(position)) {
+					return { ok: false, field: 'cardLayout.breaks' };
+				}
+				previous = position;
+			}
+			if (entry.positions.length) breaks.push({ line: entry.line, positions: [...entry.positions] as number[] });
+		}
+		breaks.sort((left, right) => left.line - right.line);
+	}
+
+	return {
+		ok: true,
+		value: {
+			version: 1,
+			variant: value.variant,
+			palette: value.palette,
+			font: value.font,
+			alignment: value.alignment,
+			textSize: value.textSize,
+			showTranslation: value.showTranslation,
+			...(highlight === undefined ? {} : { highlight }),
+			...(breaks?.length ? { breaks } : {})
+		}
 	};
 }
 
@@ -1669,6 +1830,10 @@ function boundedText(value: unknown, maximum: number): string | null {
 
 function isIntegerInRange(value: unknown, minimum: number, maximum: number): value is number {
 	return typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum && value <= maximum;
+}
+
+function cardLayoutHeaders(metadata: Pick<ShareMetadata, 'cardLayout'>): Record<string, string> {
+	return metadata.cardLayout?.version === 1 ? { 'X-MyGo-Card-Layout': '1' } : {};
 }
 
 function json(
