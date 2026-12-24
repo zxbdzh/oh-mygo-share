@@ -2,6 +2,7 @@
 	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import LyricCard from './LyricCard.svelte';
 	import { lyricCard } from '../lyric-card';
+	import mark from '../assets/favicon.svg';
 	import SharedStage from './SharedStage.svelte';
 	import StageSettings from './StageSettings.svelte';
 	import { SHARED_STAGE_STYLES } from '../shared-stage-styles';
@@ -318,6 +319,7 @@
 	class:controls-hidden={chromeHidden} class:card-mode={view !== 'stage'} data-theme={share.template}>
 	{#if unavailable}
 		<main class="unavailable">
+			<img src={mark} width="36" height="36" alt="Oh MyGo Share" />
 			<h1>分享不可用</h1>
 			<p role="alert">此链接已过期、被撤销，或无法播放。请联系分享者重新生成链接。</p>
 		</main>
@@ -330,12 +332,7 @@
 	{#if card}
 		<div class="card-view" role="main" hidden={view === 'stage'} aria-label="歌词卡">
 			<header class="card-header">
-				<span>
-					<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
-						<path d="M2 9v6M7 4v16M12 2v20M17 6v12M22 9v6" />
-					</svg>
-					Oh MyGo Music
-				</span>
+				<span>Oh MyGo Music</span>
 				{#if share.sourceUrl}<a href={share.sourceUrl} target="_blank" rel="noreferrer">查看原曲</a>{/if}
 			</header>
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex (长卡片需要键盘可滚动，播放按钮始终在滚动区外) -->
@@ -366,6 +363,7 @@
 
 	{#if view !== 'intro'}
 	<header class="stage-toolbar" inert={view === 'card'}>
+		<img src={mark} width="24" height="24" alt="Oh MyGo Music" />
 		{#if card}
 			<button class="view-button" type="button" bind:this={cardButton} onclick={() => switchView('card')}>切回卡面</button>
 		{/if}
@@ -542,8 +540,9 @@
 	}
 
 	.unavailable { display: grid; place-content: center; height: 100%; padding: 0 24px; text-align: center; }
-	.unavailable h1 { font-size: 2rem; }
-	.unavailable p { color: #c6c6d0; }
+	.unavailable img { justify-self: center; }
+	.unavailable h1 { margin-top: 16px; font-size: 2rem; }
+	.unavailable p { color: #c6c6d0; text-wrap: balance; }
 	.card-mode .stage-toolbar, .card-mode .stage { visibility: hidden; }
 	.card-mode .ambient { animation: none; filter: blur(64px) brightness(.55) saturate(1.65); }
 	.card-view:not([hidden]) {
@@ -562,7 +561,12 @@
 		gap: 10px;
 	}
 	.card-header { justify-content: space-between; min-height: clamp(52px, 10.5dvh, 88px); padding: 0 3px; }
-	.card-header span { font-size: clamp(14px, 4.4vw, 18px); font-weight: 600; }
+	.card-header span {
+		padding-left: 34px;
+		background: url('../assets/favicon.svg') left center / 24px 24px no-repeat;
+		font-size: clamp(14px, 4.4vw, 18px);
+		font-weight: 600;
+	}
 	.card-header a, .card-hint { font-size: 13px; color: #dedde6; }
 	.card-header a { min-height: 44px; text-decoration: none; }
 	.card-header a:hover { text-decoration: underline; }
@@ -890,7 +894,7 @@
 	.stage-mode .time-row { margin-top: -10px; margin-bottom: 8px; }
 	.stage-mode .cover-frame { width: 44px; grid-row: 2; grid-column: 1; border-radius: 8px; }
 	.stage-mode .song-info { grid-row: 2; grid-column: 2; margin: 0; }
-	.stage-mode h1 { font-size: 14px; }
+	.stage-mode .song-info h1 { font-size: 14px; }
 	.stage-mode .artists { font-size: 12px; margin-top: 2px; }
 	.stage-mode .share-info { display: none; }
 	.stage-mode .transport { grid-row: 2; grid-column: 3; margin: 0; }
@@ -984,7 +988,7 @@
 		.stage-mode .identity { grid-template-columns: 44px minmax(0, 1fr) 56px; gap: 0 12px; }
 		.stage-mode .volume-control { grid-row: 3; grid-column: 2 / -1; width: min(208px, 100%); }
 		.stage-mode .error { grid-row: 4; }
-		.stage-mode h1 { display: block; white-space: nowrap; }
+		.stage-mode .song-info h1 { display: block; white-space: nowrap; }
 	}
 
 	@media (max-width: 440px) {

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import mark from '#lib/assets/favicon.svg';
 	import Player from '../../../lib/components/Player.svelte';
 	import type { PageData } from './$types';
 
@@ -41,7 +42,7 @@
 {#if data.error}
 	<main class="error-page">
 		<div>
-			<p class="eyebrow">Oh MyGo Share</p>
+			<p class="eyebrow"><img src={mark} width="32" height="32" alt="" /> Oh MyGo Share</p>
 			<h1>分享不可用</h1>
 			<p>此链接已过期、被撤销，或无法播放。</p>
 		</div>
@@ -51,7 +52,7 @@
 		<Player share={data.share} token={data.share.token} />
 	{/key}
 {:else}
-	<main class="loading-page"><p>正在准备分享…</p></main>
+	<main class="loading-page"><p><img src={mark} width="32" height="32" alt="Oh MyGo Share" /> 正在准备分享…</p></main>
 {/if}
 
 <style>
@@ -70,16 +71,18 @@
 		padding: 2rem;
 	}
 
-	.error-page > div {
+	.error-page > div,
+	.loading-page p {
 		margin: 0 auto;
 		max-width: 32rem;
 	}
 
-	.eyebrow {
-		color: #e98ab8;
-		font-size: 0.72rem;
-		letter-spacing: 0.12em;
-		text-transform: uppercase;
+	.eyebrow,
+	.loading-page p {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		font: 600 1rem 'Segoe UI', sans-serif;
 	}
 
 	h1 {
