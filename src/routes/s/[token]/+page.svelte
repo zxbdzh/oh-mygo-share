@@ -47,7 +47,9 @@
 		</div>
 	</main>
 {:else if data.share}
-	<Player share={data.share} token={data.share.token} />
+	{#key data.share.token}
+		<Player share={data.share} token={data.share.token} />
+	{/key}
 {:else}
 	<main class="loading-page"><p>正在准备分享…</p></main>
 {/if}

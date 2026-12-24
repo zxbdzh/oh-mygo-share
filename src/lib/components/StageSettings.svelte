@@ -25,7 +25,7 @@
 		claddagh: ['回环', 'Claddagh'], pendolo: ['时计', 'Pendolo'], monet: ['莫奈', 'Monet'],
 		diorama: ['镜台', 'Diorama'], sonnet: ['商籁', 'Sonnet'], tempera: ['凝彩', 'Tempera'],
 		lumiere: ['绘光', 'Lumiere'], hanabi: ['花火', 'Hanabi'], nebbia: ['雾笺', 'Nebbia'],
-		metaphor: ['隐喻', 'Metaphor'], machi: ['町景', 'Machi']
+		metaphor: ['隐喻', 'Metaphor'], machi: ['町景', 'Machi'], tilt: ['倾斜', 'Tilt']
 	} as const satisfies Record<(typeof SHARED_STAGE_STYLES)[number], readonly [string, string]>;
 
 	const selected = $derived(SHARED_STAGE_STYLES.find((id) => id === style) ?? '');

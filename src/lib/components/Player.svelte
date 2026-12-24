@@ -1,5 +1,7 @@
 <script lang="ts">
-	import { onDestroy, onMount, untrack } from 'svelte';
+	import { onDestroy, onMount, tick, untrack } from 'svelte';
+	import LyricCard from './LyricCard.svelte';
+	import { lyricCard } from '../lyric-card';
 	import SharedStage from './SharedStage.svelte';
 	import StageSettings from './StageSettings.svelte';
 	import { SHARED_STAGE_STYLES } from '../shared-stage-styles';
@@ -13,6 +15,8 @@
 	};
 
 	let { share, token }: Props = $props();
+	// 路由按 token 创建实例，旧请求迟到时只关闭原链接下的会话。
+	const publicPath = untrack(() => `/api/public/${token}`);
 	let shell: HTMLDivElement;
 	let canFullscreen = $state(false);
 	let fullscreen = $state(false);
@@ -29,7 +33,14 @@
 	let volume = $state(0.85);
 	let busy = $state(false);
 	let errorMessage = $state('');
-	// 分享页只用律动舞台一种视图，分享快照里的视图偏好不再生效。
+	const card = $derived(lyricCard(share));
+	const playLabel = $derived(share.mode === 'clip' ? '播放片段' : '播放整首');
+	// 首次真正开始播放才挂载舞台，之后只切可见性，不重建舞台、音频或会话。
+	let view = $state<'intro' | 'stage' | 'card'>(untrack(() => card ? 'intro' : 'stage'));
+	let unavailable = $state(untrack(() => share.available === false));
+	let disposed = false;
+	let stageButton = $state<HTMLButtonElement>();
+	let cardButton = $state<HTMLButtonElement>();
 	// 样式默认莫奈；空串在样式列表里代表经典 Flow，与「未指定」同值，因此显式排除。
 	let stageStyle = $state<string>(untrack(() => {
 		const style = share.stageStyle;
@@ -47,6 +58,7 @@
 	const chromeHidden = $derived(controlsHidden && !settingsOpen && !errorMessage);
 
 	onMount(() => {
+		if (unavailable) return;
 		try {
 			const saved = stagePreferences(JSON.parse(localStorage.getItem('oh-mygo-share:stage:v1') ?? '{}'));
 			stageIntensity = saved.intensity;
@@ -57,24 +69,47 @@
 			// 禁用存储或旧数据损坏时仍可正常收听，只是不记住显示偏好。
 		}
 		preferencesLoaded = true;
-		void fetch(`/api/public/${token}/open`, { method: 'POST' })
+		void fetch(`${publicPath}/open`, { method: 'POST' })
 			.then((response) => {
-				if (!response.ok) errorMessage = response.status === 410 ? '分享已过期或被撤销。' : '未能更新有效期，播放时将重新检查。';
+				if (disposed || response.ok) return;
+				if (response.status === 410 || response.status === 404) markUnavailable();
+				else if (!busy && !sessionId) errorMessage = '未能更新有效期，播放时将重新检查。';
 			})
-			.catch(() => { errorMessage = '网络暂不可用，请检查连接后重试。'; });
+			.catch(() => {
+				if (!busy && !sessionId) errorMessage = '网络暂不可用，播放时将重新检查。';
+			});
 		canFullscreen = document.fullscreenEnabled;
 		const syncFullscreen = () => { fullscreen = document.fullscreenElement === shell; };
 		document.addEventListener('fullscreenchange', syncFullscreen);
 		return () => document.removeEventListener('fullscreenchange', syncFullscreen);
 	});
 
-	onDestroy(() => { closeSession(); spectrum?.destroy(); });
+	onDestroy(() => {
+		disposed = true;
+		audio?.pause();
+		closeSession();
+		spectrum?.destroy();
+	});
+
+	function markUnavailable() {
+		unavailable = true;
+		audio?.pause();
+		closeSession();
+	}
+
+	async function switchView(next: 'stage' | 'card') {
+		view = next;
+		revealControls();
+		await tick();
+		// 触发切换的按钮已不可见，键盘焦点随视图落到对应的切回入口。
+		(next === 'stage' ? cardButton : stageButton)?.focus({ preventScroll: true });
+	}
 
 	function revealControls(event?: PointerEvent) {
 		clearTimeout(hideTimer);
 		controlsHidden = false;
 		// 暂停时保留播放入口，按住进度条期间也要一直能看到当前位置。
-		if (playing && !settingsOpen && !event?.buttons) {
+		if (view === 'stage' && playing && !settingsOpen && !event?.buttons) {
 			hideTimer = setTimeout(() => {
 				// 键盘正操作控件时，播放条和为它让位的字幕必须保持同一个可见状态。
 				controlsHidden = !shell?.querySelector(':is(.stage-toolbar, .identity) :focus-visible');
@@ -104,40 +139,58 @@
 
 	async function ensureSession(): Promise<boolean> {
 		if (sessionId && audioUrl) return true;
-		busy = true;
-		errorMessage = '';
 		try {
-			const response = await fetch(`/api/public/${token}/sessions`, { method: 'POST' });
-			if (!response.ok) throw new Error('分享已不可用，请联系分享者重新生成链接。');
+			const response = await fetch(`${publicPath}/sessions`, { method: 'POST' });
+			if (response.status === 410 || response.status === 404) {
+				markUnavailable();
+				return false;
+			}
+			if (!response.ok) throw new Error('session_failed');
 			const result = (await response.json()) as Session;
+			if (typeof result.sessionId !== 'string' || !result.sessionId || typeof result.audioUrl !== 'string' || !result.audioUrl) {
+				throw new Error('invalid_session');
+			}
 			sessionId = result.sessionId;
+			if (disposed || unavailable || !audio) {
+				closeSession();
+				return false;
+			}
 			audioUrl = result.audioUrl;
-			if (audio) audio.src = result.audioUrl;
+			audio.src = result.audioUrl;
 			return true;
-		} catch (error) {
-			errorMessage = error instanceof Error ? error.message : '无法准备音频。';
+		} catch {
+			errorMessage = '暂时无法开始收听，请检查网络后点击播放重试。';
 			return false;
-		} finally {
-			busy = false;
 		}
 	}
 
 	async function togglePlayback() {
-		if (!audio || busy) return;
+		if (!audio || busy || unavailable || disposed) return;
 		if (playing) {
 			audio.pause();
 			return;
 		}
-		spectrum ??= createAudioSpectrum(audio);
-		const preparingSpectrum = spectrum.prepare();
-		if (!(await ensureSession())) return;
-		// 恢复前由服务端核验，不能依靠浏览器已缓冲的音频绕过暂停到期。
-		if (!(await sendActivity(true))) return;
+		// 锁住整个准备阶段，避免在会话已创建、媒体还未就绪时重复点击。
+		busy = true;
+		errorMessage = '';
 		try {
+			spectrum ??= createAudioSpectrum(audio);
+			const preparingSpectrum = spectrum.prepare();
+			if (!(await ensureSession())) return;
+			// 恢复前由服务端核验，不能依靠浏览器已缓冲的音频绕过暂停到期。
+			if (!(await sendActivity(true))) return;
 			await preparingSpectrum;
+			if (disposed || unavailable || !sessionId || !audio) return;
+			if (audio.error) {
+				pendingSeekMs = currentTimeMs;
+				audio.load();
+			}
 			await audio.play();
 		} catch {
-			errorMessage = '播放被阻塞，请点击播放重试。';
+			if (!errorMessage) errorMessage = '播放被阻止，请点击播放重试。';
+			if (!playing && sessionId) void sendActivity(false);
+		} finally {
+			busy = false;
 		}
 	}
 
@@ -145,11 +198,11 @@
 		const id = sessionId;
 		if (!id) return false;
 		try {
-		const response = await fetch(`/api/public/${token}/sessions/${id}/activity`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ playing: isPlaying })
-		});
+			const response = await fetch(`${publicPath}/sessions/${id}/activity`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ playing: isPlaying })
+			});
 			if (sessionId !== id) return false;
 			if ([401, 404, 410].includes(response.status)) {
 				audio?.pause();
@@ -160,14 +213,14 @@
 			if (!response.ok) throw new Error('activity_failed');
 			return true;
 		} catch {
-			errorMessage = '无法连接分享服务，请检查网络后重试。';
+			if (sessionId === id) errorMessage = '无法连接分享服务，请检查网络后重试。';
 			return false;
 		}
 	}
 
 	function startActivity() {
 		stopActivity();
-		void sendActivity(true);
+		if (!busy) void sendActivity(true);
 		activityInterval = setInterval(() => {
 			if (playing && audio && !audio.paused && !audio.ended && audio.readyState >= 3) void sendActivity(true);
 		}, 30_000);
@@ -179,9 +232,20 @@
 	}
 
 	function onPlay() {
+		if (!sessionId || unavailable || disposed) {
+			audio?.pause();
+			return;
+		}
+		if (playing || audio?.paused) return;
+		if (view === 'intro') void switchView('stage');
 		playing = true;
 		errorMessage = '';
 		startActivity();
+	}
+
+	function onAudioError() {
+		onPause();
+		errorMessage = '音频加载失败，请点击播放重试。';
 	}
 
 	function onPause() {
@@ -205,7 +269,7 @@
 		audioUrl = '';
 		playing = false;
 		if (id) {
-			void fetch(`/api/public/${token}/sessions/${id}/close`, { method: 'POST' }).catch(
+			void fetch(`${publicPath}/sessions/${id}/close`, { method: 'POST' }).catch(
 				() => undefined
 			);
 		}
@@ -251,13 +315,60 @@
 	onpointercancel={revealControls} onkeydown={() => revealControls()} onfocusin={() => revealControls()} />
 
 <div bind:this={shell} class="player-shell stage-mode"
-	class:controls-hidden={chromeHidden} data-theme={share.template}>
+	class:controls-hidden={chromeHidden} class:card-mode={view !== 'stage'} data-theme={share.template}>
+	{#if unavailable}
+		<main class="unavailable">
+			<h1>分享不可用</h1>
+			<p role="alert">此链接已过期、被撤销，或无法播放。请联系分享者重新生成链接。</p>
+		</main>
+	{:else}
 	<div
 		class="ambient"
 		style:background-image={share.coverUrl ? `url("${share.coverUrl}")` : undefined}
 	></div>
 
-	<header class="stage-toolbar">
+	{#if card}
+		<div class="card-view" role="main" hidden={view === 'stage'} aria-label="歌词卡">
+			<header class="card-header">
+				<span>
+					<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+						<path d="M2 9v6M7 4v16M12 2v20M17 6v12M22 9v6" />
+					</svg>
+					Oh MyGo Music
+				</span>
+				{#if share.sourceUrl}<a href={share.sourceUrl} target="_blank" rel="noreferrer">查看原曲</a>{/if}
+			</header>
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex (长卡片需要键盘可滚动，播放按钮始终在滚动区外) -->
+			<section class="card-reader" aria-label="卡面内容" tabindex="0">
+				<LyricCard {share} {card} />
+			</section>
+			<div class="card-actions">
+				{#if errorMessage}<p class="error" role="alert">{errorMessage}</p>{/if}
+				<button class="card-play" type="button" onclick={togglePlayback} aria-busy={busy} aria-disabled={busy}>
+					<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+						{#if playing}
+							<rect x="5" y="3" width="5" height="18" rx="1" />
+							<rect x="14" y="3" width="5" height="18" rx="1" />
+						{:else}
+							<polygon points="5,2 5,22 21,12" />
+						{/if}
+					</svg>
+					{busy ? '准备中…' : playing ? '暂停' : playLabel}
+				</button>
+				{#if view === 'intro'}
+					<p class="card-hint">播放后进入律动，随时可以切回卡片</p>
+				{:else}
+					<button class="view-button" type="button" bind:this={stageButton} onclick={() => switchView('stage')}>返回律动</button>
+				{/if}
+			</div>
+		</div>
+	{/if}
+
+	{#if view !== 'intro'}
+	<header class="stage-toolbar" inert={view === 'card'}>
+		{#if card}
+			<button class="view-button" type="button" bind:this={cardButton} onclick={() => switchView('card')}>切回卡面</button>
+		{/if}
 		<StageSettings bind:style={stageStyle} bind:intensity={stageIntensity} bind:language={stageLanguage}
 			bind:sparks={stageSparks} bind:hotComments={stageHotComments} bind:open={settingsOpen}
 			{sparksAvailable} hasHotComments={Boolean(share.hotComments?.length)} />
@@ -275,7 +386,7 @@
 		{/if}
 	</header>
 
-	<main class="stage">
+	<main class="stage" inert={view === 'card'}>
 		<section class="identity" aria-label="正在播放">
 			<div class="cover-frame">
 				{#if share.coverUrl}
@@ -376,18 +487,20 @@
 				{chromeHidden} {getLevels} />
 		</section>
 	</main>
+	{/if}
 
 	<audio
 		bind:this={audio}
 		bind:volume
 		preload="none"
-		onplay={onPlay}
+		onplaying={onPlay}
 		onpause={onPause}
 		onended={onEnded}
 		ontimeupdate={updateTime}
 		onloadedmetadata={updateDuration}
-		onerror={() => (errorMessage = '音频加载失败。')}
+		onerror={onAudioError}
 	></audio>
+	{/if}
 </div>
 
 <style>
@@ -426,6 +539,83 @@
 		position: absolute;
 		inset: 0;
 		background: linear-gradient(180deg, rgb(11 11 13 / 8%), rgb(11 11 13 / 50%));
+	}
+
+	.unavailable { display: grid; place-content: center; height: 100%; padding: 0 24px; text-align: center; }
+	.unavailable h1 { font-size: 2rem; }
+	.unavailable p { color: #c6c6d0; }
+	.card-mode .stage-toolbar, .card-mode .stage { visibility: hidden; }
+	.card-mode .ambient { animation: none; filter: blur(64px) brightness(.55) saturate(1.65); }
+	.card-view:not([hidden]) {
+		position: absolute;
+		inset: 0;
+		display: grid;
+		grid-template-rows: auto minmax(0, 1fr) auto;
+		grid-template-columns: minmax(0, 1fr);
+		width: min(calc(100% - 36px), clamp(340px, 55dvh, 510px));
+		margin: auto;
+		padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom);
+	}
+	.card-header, .card-header span, .card-header a, .card-play {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+	}
+	.card-header { justify-content: space-between; min-height: clamp(52px, 10.5dvh, 88px); padding: 0 3px; }
+	.card-header span { font-size: clamp(14px, 4.4vw, 18px); font-weight: 600; }
+	.card-header a, .card-hint { font-size: 13px; color: #dedde6; }
+	.card-header a { min-height: 44px; text-decoration: none; }
+	.card-header a:hover { text-decoration: underline; }
+	/* 短摘录保持画幅，超长双语卡单独滚动，不推走收听入口。 */
+	.card-reader {
+		container-type: inline-size;
+		display: flex;
+		flex-direction: column;
+		overflow: auto;
+		overscroll-behavior: contain;
+		scrollbar-width: thin;
+		border-radius: 5px;
+	}
+	.card-reader:focus-visible { outline: 2px solid white; outline-offset: 3px; }
+	.card-actions { padding: clamp(10px, 4dvh, 36px) 6px clamp(12px, 6dvh, 52px); text-align: center; }
+	.card-actions .error { margin: 0 0 10px; color: #ffdad4; }
+	.card-play {
+		justify-content: center;
+		width: 100%;
+		min-height: clamp(46px, 7dvh, 56px);
+		border: 0;
+		border-radius: 999px;
+		background: #f9f8fc;
+		color: #17171e;
+		font: inherit;
+		font-size: 17px;
+		font-weight: 700;
+		cursor: pointer;
+	}
+	.card-play:hover { background: white; }
+	.card-play:active { background: #e0dfea; }
+	.card-play[aria-disabled='true'] { cursor: wait; }
+	.card-hint { margin: clamp(10px, 3.1dvh, 26px) 0 10px; }
+	.view-button {
+		min-height: 44px;
+		border: 0;
+		border-radius: 999px;
+		padding: 0 12px;
+		font: inherit;
+		font-weight: 600;
+		font-size: 13px;
+		cursor: pointer;
+		background: rgb(15 15 24 / 54%);
+		color: #fff;
+	}
+	.view-button:hover { background: rgb(15 15 24 / 80%); }
+	.card-actions .view-button { margin-top: 10px; padding: 0 24px; }
+	@media (max-height: 600px) {
+		.card-hint { display: none; }
+		.card-actions { padding-block: 10px; }
+		.card-actions:has(.view-button) { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
+		.card-actions .view-button { margin-top: 0; }
+		.card-actions .error { grid-column: 1 / -1; }
 	}
 
 	.stage-toolbar {
@@ -795,6 +985,15 @@
 		.stage-mode .volume-control { grid-row: 3; grid-column: 2 / -1; width: min(208px, 100%); }
 		.stage-mode .error { grid-row: 4; }
 		.stage-mode h1 { display: block; white-space: nowrap; }
+	}
+
+	@media (max-width: 440px) {
+		.stage-toolbar:has(.view-button) { column-gap: 4px; }
+		.stage-toolbar .view-button { padding-inline: 8px; }
+		.stage-toolbar:has(.view-button) .stage-source { gap: 8px; }
+	}
+	@media (max-width: 375px) {
+		.stage-toolbar:has(.view-button) .stage-source span { display: none; }
 	}
 
 	@media (prefers-reduced-motion: reduce) {
