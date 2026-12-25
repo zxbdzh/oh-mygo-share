@@ -9,7 +9,7 @@ import { copyFile, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { processMediaFile, warmMediaProbe } from './media-processor';
+import { processMediaFile } from './media-processor';
 import type { ShareCardLayout, ShareHotComment, ShareLyricWord, ShareStagePalette, ShareStageSnapshot, ShareStageTheme, ShareStageTuning, ShareTemplate } from '../types';
 import { SHARE_TEMPLATES, supportsCardVariant } from '../types';
 import { SHARED_STAGE_STYLES } from '../shared-stage-styles';
@@ -309,8 +309,6 @@ export function createShareApi(options: ShareApiOptions) {
 	let runningProcessors = 0;
 	const processorWaiters: Array<() => void> = [];
 	const mediaProcessor = options.mediaProcessor ?? processMediaFile;
-	// 注入替身（测试）时没有真实 ffprobe，不要预热。
-	const warmProbe = options.mediaProcessor === undefined ? warmMediaProbe : () => {};
 	const publicOrigin = parsePublicOrigin(options.publicOrigin ?? 'http://localhost:3000');
 	const processingJobs = new Set<Promise<void>>();
 	const recoveryTask = recoverInterruptedJobs();
@@ -598,7 +596,6 @@ export function createShareApi(options: ShareApiOptions) {
 			return;
 		}
 		try {
-			warmProbe(metadata, mimeType);
 			const bytes = await downloadRemoteAudio(audio, inputPath, admitted.maxBytes, options.allowPrivateAudioHosts === true);
 			if (bytes === 0) throw new Error('empty_audio');
 			setProcessing.run(now().toISOString(), id);
@@ -688,7 +685,6 @@ export function createShareApi(options: ShareApiOptions) {
 		const inputPath = join(options.mediaDirectory, `.${id}.upload`);
 		try {
 			const metadata = JSON.parse(row.metadata_json) as ShareMetadata;
-			warmProbe(metadata, mimeType);
 			const uploadedBytes = await writeBoundedUpload(request.body, inputPath, admitted.maxBytes);
 			if (uploadedBytes === 0) throw new Error('empty_audio');
 			setProcessing.run(now().toISOString(), id);

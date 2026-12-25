@@ -1,29 +1,10 @@
 import { execFile } from 'node:child_process';
-import { copyFile, readFile, rm, stat } from 'node:fs/promises';
+import { constants, copyFile, readFile, rm, stat } from 'node:fs/promises';
 import { promisify } from 'node:util';
-import type { MediaProcessor, ShareMetadata } from './share-api';
+import type { MediaProcessor } from './share-api';
+import { losslessDurationMs } from './lossless-duration';
 
 const execute = promisify(execFile);
-
-function isFullMp3(metadata: ShareMetadata, mimeType: string): boolean {
-	return metadata.mode === 'full' && mimeType === 'audio/mpeg';
-}
-
-let warming = false;
-
-// 整曲 MP3 先在进程内校验，不能为它额外启动一次耗时的冷预热。
-export function warmMediaProbe(metadata: ShareMetadata, mimeType: string): void {
-	if (warming || isFullMp3(metadata, mimeType)) return;
-	warming = true;
-	execFile(
-		process.env.FFPROBE_PATH ?? 'ffprobe',
-		['-version'],
-		{ windowsHide: true, timeout: 30_000, maxBuffer: 1024 * 1024 },
-		() => {
-			warming = false;
-		}
-	);
-}
 
 const supportedTypes: Record<string, string> = {
 	'audio/aac': 'aac',
@@ -48,8 +29,12 @@ type ProbeResult = { format?: { duration?: string; format_name?: string }; strea
 
 const containerNames: Record<string, string> = { aac: 'aac', flac: 'flac', m4a: 'mp4', mp3: 'mp3', ogg: 'ogg', wav: 'wav' };
 
-async function probeSourceDurationMs(inputPath: string, extension: string): Promise<number> {
-	const source = await probe(inputPath);
+// 源文件与成品都要实测。常见格式直接校验，否则沿用探测器的容器与音轨检查。
+async function measureDurationMs(path: string, extension: string): Promise<number> {
+	const measured = extension === 'mp3' ? await indexedMp3DurationMs(path) : await losslessDurationMs(path, extension);
+	if (measured !== undefined) return measured;
+
+	const source = await probe(path);
 	const sourceDurationMs = durationMs(source);
 	if (!source.streams?.some((stream) => stream.codec_type === 'audio')) {
 		throw new Error('audio_stream_missing');
@@ -63,12 +48,13 @@ export const processMediaFile: MediaProcessor = async (inputPath, outputPath, me
 	const extension = supportedTypes[inputMimeType];
 	if (!extension) throw new Error('unsupported_media_type');
 
-	const measured = isFullMp3(metadata, inputMimeType) ? await indexedMp3DurationMs(inputPath) : undefined;
-	const sourceDurationMs = measured ?? await probeSourceDurationMs(inputPath, extension);
+	const sourceDurationMs = await measureDurationMs(inputPath, extension);
+	const mimeType = inputMimeType === 'audio/x-wav' ? 'audio/wav' : inputMimeType;
 
 	if (metadata.mode === 'full') {
-		await copyFile(inputPath, outputPath);
-		return { mimeType: inputMimeType === 'audio/x-wav' ? 'audio/wav' : inputMimeType, durationMs: sourceDurationMs };
+		// 支持写时复制的卷不必再写一整份无损文件；保留输入路径供中断恢复。
+		await copyFile(inputPath, outputPath, constants.COPYFILE_FICLONE);
+		return { mimeType, durationMs: sourceDurationMs };
 	}
 
 	const startMs = metadata.clipStartMs;
@@ -112,18 +98,11 @@ export const processMediaFile: MediaProcessor = async (inputPath, outputPath, me
 		{ windowsHide: true, timeout: 15 * 60 * 1000, maxBuffer: 1024 * 1024 }
 	);
 	try {
-		const processed = await probe(outputPath);
-		const processedDurationMs = durationMs(processed);
-		if (
-			!processed.streams?.some((stream) => stream.codec_type === 'audio') ||
-			Math.abs(processedDurationMs - (endMs - startMs)) > 100
-		) {
+		const processedDurationMs = await measureDurationMs(outputPath, extension);
+		if (Math.abs(processedDurationMs - (endMs - startMs)) > 100) {
 			throw new Error('processed_clip_duration_mismatch');
 		}
-		return {
-			mimeType: inputMimeType === 'audio/x-wav' ? 'audio/wav' : inputMimeType,
-			durationMs: processedDurationMs
-		};
+		return { mimeType, durationMs: processedDurationMs };
 	} catch (error) {
 		await rm(outputPath, { force: true });
 		throw error;

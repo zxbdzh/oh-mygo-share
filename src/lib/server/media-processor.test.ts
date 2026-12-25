@@ -17,7 +17,7 @@ const mediaToolsAvailable = [ffmpeg, ffprobe].every((tool) => {
 
 describe('media processing', () => {
 	// NAS 冷启动探测工具可超过一分钟；整曲要能独立验帧，不能信任请求时长或只看文件头。
-	it.skipIf(!mediaToolsAvailable)('checks an indexed full MP3 without starting ffprobe', async () => {
+	it.skipIf(!mediaToolsAvailable)('checks indexed MP3 tracks and clips without starting ffprobe', async () => {
 		const directory = await mkdtemp(join(tmpdir(), 'oh-mygo-share-mp3-'));
 		try {
 			const source = join(directory, 'input.mp3');
@@ -37,11 +37,56 @@ describe('media processing', () => {
 			const bytes = await readFile(source);
 			expect((await readFile(output)).equals(bytes)).toBe(true);
 
+			// 片段的源文件和编码结果都带索引，前后两次探测都不应启动 ffprobe。
+			const clip = await processMediaFile(source, join(directory, 'clip.mp3'), {
+				...metadata, mode: 'clip', durationMs: 141000, clipStartMs: 1234, clipEndMs: 4234
+			}, 'audio/mpeg');
+			expect(Math.abs(clip.durationMs - 3000)).toBeLessThan(60);
+
 			// 保持索引、文件长度和首尾不变，破坏中间的帧同步字，不能直接放行。
 			const middle = Math.floor(bytes.length / 2);
 			bytes.fill(0, middle, middle + 1024);
 			await writeFile(source, bytes);
 			await expect(processMediaFile(source, join(directory, 'bad.mp3'), metadata, 'audio/mpeg')).rejects.toThrow();
+		} finally {
+			vi.unstubAllEnvs();
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	// 无损整曲要保留原始字节；即使禁用 ffprobe，片段也必须只包含选区内的采样。
+	it.skipIf(!mediaToolsAvailable)('measures and trims FLAC without a separate probe', async () => {
+		const directory = await mkdtemp(join(tmpdir(), 'oh-mygo-share-flac-'));
+		try {
+			const source = join(directory, 'source.upload');
+			const full = join(directory, 'full.flac');
+			const clip = join(directory, 'clip.flac');
+			await execute(ffmpeg, [
+				'-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'anoisesrc=r=48000:d=4:s=71',
+				'-c:a', 'flac', '-sample_fmt', 's32', '-f', 'flac', source
+			]);
+			const metadata: ShareMetadata = {
+				title: 'Noise', artists: 'Test', sourceId: 'catalog', trackId: 'sample', quality: 'lossless',
+				template: 'cinema', cardSquare: false, mode: 'full', durationMs: 6000, lyrics: [], selectedLineIndexes: []
+			};
+			vi.stubEnv('FFPROBE_PATH', join(directory, 'unavailable'));
+			expect(await processMediaFile(source, full, metadata, 'audio/flac')).toEqual({ mimeType: 'audio/flac', durationMs: 4000 });
+			const original = await readFile(source);
+			expect((await readFile(full)).equals(original)).toBe(true);
+
+			const range = { ...metadata, mode: 'clip' as const, clipStartMs: 1234, clipEndMs: 2345 };
+			expect((await processMediaFile(source, clip, range, 'audio/flac')).durationMs).toBe(1111);
+			const pcm = async (path: string) => (await execute(ffmpeg, ['-v', 'error', '-i', path, '-f', 's32le', 'pipe:1'], { encoding: 'buffer' })).stdout;
+			expect((await pcm(clip)).equals((await pcm(source)).subarray(1234 * 48 * 4, 2345 * 48 * 4))).toBe(true);
+			await expect(processMediaFile(source, clip, { ...range, clipEndMs: 5000 }, 'audio/flac')).rejects.toThrow('clip_range_mismatch');
+
+			// STREAMINFO 仍完好，破坏中间帧或截断尾帧都不能直接放行。
+			const damaged = Buffer.from(original);
+			damaged[Math.floor(damaged.length / 2)] ^= 1;
+			await writeFile(source, damaged);
+			await expect(processMediaFile(source, join(directory, 'damaged.flac'), metadata, 'audio/flac')).rejects.toThrow();
+			await writeFile(source, original.subarray(0, -3));
+			await expect(processMediaFile(source, join(directory, 'bad.flac'), metadata, 'audio/flac')).rejects.toThrow();
 		} finally {
 			vi.unstubAllEnvs();
 			await rm(directory, { recursive: true, force: true });
@@ -83,6 +128,9 @@ describe('media processing', () => {
 			};
 			await expect(processMediaFile(source, join(directory, 'mislabeled.mp3'), { ...metadata, mode: 'full' }, 'audio/mpeg')).rejects.toThrow('media_type_mismatch');
 
+			vi.stubEnv('FFPROBE_PATH', join(directory, 'unavailable'));
+			const full = await processMediaFile(source, join(directory, 'full.wav'), { ...metadata, mode: 'full', durationMs: 1 }, 'audio/x-wav');
+			expect(full).toEqual({ mimeType: 'audio/wav', durationMs: 6000 });
 			const result = await processMediaFile(source, output, metadata, 'audio/wav');
 			const outputStat = await stat(output);
 			expect(outputStat.size).toBeGreaterThan(0);
@@ -101,6 +149,7 @@ describe('media processing', () => {
 			expect(fadedResult.durationMs).toBe(result.durationMs);
 			expect((await pcm(faded)).stdout).not.toEqual(cropped.stdout);
 		} finally {
+			vi.unstubAllEnvs();
 			await rm(directory, { recursive: true, force: true });
 		}
 	});
