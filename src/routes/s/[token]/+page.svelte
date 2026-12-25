@@ -1,5 +1,5 @@
 <script lang="ts">
-	import mark from '#lib/assets/favicon.svg';
+	import ShareWelcome from '#lib/components/ShareWelcome.svelte';
 	import Player from '../../../lib/components/Player.svelte';
 	import type { PageData } from './$types';
 
@@ -20,7 +20,7 @@
 	<title>{data.share ? `${data.share.title} · Oh MyGo Share` : 'Oh MyGo Share'}</title>
 	<meta
 		name="description"
-		content={data.share ? `${data.share.title} by ${data.share.artists}` : 'Shared listening page'}
+		content={cardTitle || cardDescription}
 	/>
 	{#if data.share}
 		<meta property="og:type" content="website" />
@@ -39,61 +39,10 @@
 	{/if}
 </svelte:head>
 
-{#if data.error}
-	<main class="error-page">
-		<div>
-			<p class="eyebrow"><img src={mark} width="32" height="32" alt="" /> Oh MyGo Share</p>
-			<h1>分享不可用</h1>
-			<p>此链接已过期、被撤销，或无法播放。</p>
-		</div>
-	</main>
-{:else if data.share}
+{#if data.share && !data.error}
 	{#key data.share.token}
 		<Player share={data.share} token={data.share.token} />
 	{/key}
 {:else}
-	<main class="loading-page"><p><img src={mark} width="32" height="32" alt="Oh MyGo Share" /> 正在准备分享…</p></main>
+	<ShareWelcome unavailable />
 {/if}
-
-<style>
-	:global(body) {
-		margin: 0;
-	}
-
-	.error-page,
-	.loading-page {
-		align-items: center;
-		background: #101116;
-		box-sizing: border-box;
-		color: #f4f3f0;
-		display: flex;
-		min-height: 100svh;
-		padding: 2rem;
-	}
-
-	.error-page > div,
-	.loading-page p {
-		margin: 0 auto;
-		max-width: 32rem;
-	}
-
-	.eyebrow,
-	.loading-page p {
-		display: flex;
-		align-items: center;
-		gap: 10px;
-		font: 600 1rem 'Segoe UI', sans-serif;
-	}
-
-	h1 {
-		font-size: clamp(2.2rem, 6vw, 4.5rem);
-		letter-spacing: -0.05em;
-		margin: 0.5rem 0;
-	}
-
-	.error-page p:last-child,
-	.loading-page p {
-		color: #b5b3bd;
-		line-height: 1.6;
-	}
-</style>

@@ -36,11 +36,11 @@
 	});
 </script>
 
-<button type="button" class="trigger" aria-label="舞台设置" aria-haspopup="dialog" aria-expanded={open} onclick={() => { open = true; }}>
+<button type="button" class="trigger" title="舞台设置" aria-label="舞台设置" aria-haspopup="dialog" aria-expanded={open} onclick={() => { open = true; }}>
 	<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
 		<path d="M3 7h6m5 0h7M3 17h10m5 0h3" /><circle cx="11.5" cy="7" r="2.5" /><circle cx="15.5" cy="17" r="2.5" />
 	</svg>
-	舞台设置<span class="current">{names[selected][0]}</span>
+	<span class="label">舞台设置</span><span class="current">{names[selected][0]}</span>
 </button>
 
 <dialog bind:this={dialog} aria-label="舞台设置" closedby="any" onclose={() => { if (!dialog.open) open = false; }}
@@ -81,7 +81,7 @@
 							<label class="choice" class:chosen={style === id}>
 								<input type="radio" name="stage-style" bind:group={style} value={id} aria-label={names[id].join(' · ')} />
 								<span class="preview">
-									<img src={`/stage-previews/${id || 'classic'}.jpg`} width="240" height="135" loading="lazy" decoding="async" alt="" />
+									<img src={id === 'tilt' ? '/stage-previews/tilt.svg' : `/stage-previews/${id || 'classic'}.jpg`} width="240" height="135" loading="lazy" decoding="async" alt="" />
 									{#if style === id}<span class="check" aria-hidden="true">✓</span>{/if}
 								</span>
 								<span class="caption"><b>{names[id][0]}</b><small lang="en">{names[id][1]}</small></span>
@@ -137,8 +137,10 @@
 	.caption b { font-size: 13px; font-weight: 600; }
 	.caption small { color: #afbbc4; font-size: 11px; }
 	@media (max-width: 600px) {
-		.trigger { gap: 6px; padding-inline: 8px; }
-		.current { display: none; }
+		.trigger { width: 44px; padding: 0; }
+		.label, .current { display: none; }
+		.preferences { grid-template-columns: 1fr; gap: 0; }
+		select { min-height: 44px; }
 		dialog { width: 100%; max-height: 82dvh; margin: auto 0 0; border-radius: 16px 16px 0 0; border-bottom: 0; }
 		.panel-body { padding-bottom: max(20px, env(safe-area-inset-bottom)); }
 		.gallery { grid-template-columns: repeat(2, minmax(0, 1fr)); }

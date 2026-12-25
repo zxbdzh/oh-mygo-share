@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="135" viewBox="0 0 240 135">
+  <defs>
+    <radialGradient id="light" cx="78%" cy="12%" r="96%">
+      <stop stop-color="#47555c"/><stop offset="1" stop-color="#192433"/>
+    </radialGradient>
+  </defs>
+  <path fill="url(#light)" d="M0 0h240v135H0z"/>
+  <g font-family="Georgia, 'Songti SC', serif" text-anchor="middle" font-size="23">
+    <text fill="#ffe0af" x="120" y="56" transform="rotate(12 120 48)">潮汐</text>
+    <text fill="#fff" opacity=".36" x="120" y="87">来信</text>
+    <text fill="#f0eadc" opacity=".72" x="120" y="113" font-size="10">Tidal Letters</text>
+  </g>
+</svg>

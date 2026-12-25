@@ -53,7 +53,10 @@ describe('listener first screen', () => {
 	it('keeps only public display fields, shows one gap and leaves timed stage text intact', () => {
 		const data = { ...share, greeting: '私有标记A', signature: '私有标记B', date: '私有标记C', qr: '私有标记D' };
 		const html = page(data);
-		expect(html.match(/测试唱片/g)).toHaveLength(1);
+		// 长卡片滚动时播控区也保留曲名，但整张卡只渲染一次，且只有一个可读的主标题。
+		expect(html.match(/<article\b/g)).toHaveLength(1);
+		expect(html.match(/<h1\b/g)).toHaveLength(1);
+		expect(html).toMatch(/<article\b[^>]*>.*<h1\b[^>]*>测试唱片<\/h1>.*<\/article>/s);
 		expect(html.match(/Oh MyGo Music/g)).toHaveLength(1);
 		expect(html.match(/<strong\b/g)).toHaveLength(1);
 		expect(html.match(/…/g)).toHaveLength(1);

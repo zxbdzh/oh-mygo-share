@@ -2,7 +2,7 @@
 	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import LyricCard from './LyricCard.svelte';
 	import { lyricCard } from '../lyric-card';
-	import mark from '../assets/favicon.svg';
+	import ShareWelcome from './ShareWelcome.svelte';
 	import SharedStage from './SharedStage.svelte';
 	import StageSettings from './StageSettings.svelte';
 	import { SHARED_STAGE_STYLES } from '../shared-stage-styles';
@@ -35,6 +35,8 @@
 	let busy = $state(false);
 	let errorMessage = $state('');
 	const card = $derived(lyricCard(share));
+	let tint = $state<string>();
+	let missingCover = $state(false);
 	const playLabel = $derived(share.mode === 'clip' ? '播放片段' : '播放整首');
 	// 首次真正开始播放才挂载舞台，之后只切可见性，不重建舞台、音频或会话。
 	let view = $state<'intro' | 'stage' | 'card'>(untrack(() => card ? 'intro' : 'stage'));
@@ -315,65 +317,72 @@
 <svelte:window onpointermove={revealControls} onpointerdown={revealControls} onpointerup={revealControls}
 	onpointercancel={revealControls} onkeydown={() => revealControls()} onfocusin={() => revealControls()} />
 
-<div bind:this={shell} class="player-shell stage-mode"
-	class:controls-hidden={chromeHidden} class:card-mode={view !== 'stage'} data-theme={share.template}>
+{#snippet originalLink()}
+	{#if share.sourceUrl}
+		<a class="original" href={share.sourceUrl} target="_blank" rel="noreferrer" aria-label="查看原曲">
+			原曲
+			<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+				<path d="M3 13 13 3M3.5 3H13v9.5" />
+			</svg>
+		</a>
+	{/if}
+{/snippet}
+
+<div bind:this={shell} class="player-shell" class:unavailable style:--cover-tone={tint}
+	class:controls-hidden={chromeHidden} class:card-mode={view !== 'stage'}>
 	{#if unavailable}
-		<main class="unavailable">
-			<img src={mark} width="36" height="36" alt="Oh MyGo Share" />
-			<h1>分享不可用</h1>
-			<p role="alert">此链接已过期、被撤销，或无法播放。请联系分享者重新生成链接。</p>
-		</main>
+		<ShareWelcome unavailable />
 	{:else}
-	<div
-		class="ambient"
-		style:background-image={share.coverUrl ? `url("${share.coverUrl}")` : undefined}
-	></div>
 
 	{#if card}
-		<div class="card-view" role="main" hidden={view === 'stage'} aria-label="歌词卡">
+		<div class="card-view" class:square={share.cardSquare} role="main" hidden={view === 'stage'} aria-label="歌词卡">
 			<header class="card-header">
-				<span>Oh MyGo Music</span>
-				{#if share.sourceUrl}<a href={share.sourceUrl} target="_blank" rel="noreferrer">查看原曲</a>{/if}
+				<span class="brand">Oh MyGo Music</span>
+				{@render originalLink()}
 			</header>
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex (长卡片需要键盘可滚动，播放按钮始终在滚动区外) -->
 			<section class="card-reader" aria-label="卡面内容" tabindex="0">
-				<LyricCard {share} {card} />
+				<LyricCard {share} {card} bind:tint />
 			</section>
 			<div class="card-actions">
+				<!-- 歌名和歌手已在卡面朗读，播控区只做视觉复示。 -->
+				<div class="track" aria-hidden="true">
+					<p class="title" title={share.title}>{share.title}</p>
+					{#if share.artists}<p class="artists" title={share.artists}>{share.artists}</p>{/if}
+				</div>
 				{#if errorMessage}<p class="error" role="alert">{errorMessage}</p>{/if}
-				<button class="card-play" type="button" onclick={togglePlayback} aria-busy={busy} aria-disabled={busy}>
-					<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-						{#if playing}
-							<rect x="5" y="3" width="5" height="18" rx="1" />
-							<rect x="14" y="3" width="5" height="18" rx="1" />
-						{:else}
-							<polygon points="5,2 5,22 21,12" />
-						{/if}
-					</svg>
-					{busy ? '准备中…' : playing ? '暂停' : playLabel}
-				</button>
-				{#if view === 'intro'}
-					<p class="card-hint">播放后进入律动，随时可以切回卡片</p>
-				{:else}
-					<button class="view-button" type="button" bind:this={stageButton} onclick={() => switchView('stage')}>返回律动</button>
-				{/if}
+				<div class="listen">
+					<button class="card-play" type="button" onclick={togglePlayback} aria-busy={busy} aria-disabled={busy}>
+						<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+							{#if playing}
+								<rect x="5" y="3" width="5" height="18" rx="1.5" />
+								<rect x="14" y="3" width="5" height="18" rx="1.5" />
+							{:else}
+								<path d="M6 4a1.2 1.2 0 0 1 1.8-1L21 11a1.2 1.2 0 0 1 0 2L7.8 21A1.2 1.2 0 0 1 6 20Z" />
+							{/if}
+						</svg>
+						{busy ? '准备中…' : playing ? '暂停' : playLabel}
+					</button>
+					{#if view === 'card'}
+						<button class="view-button" type="button" bind:this={stageButton} onclick={() => switchView('stage')}>返回律动</button>
+					{/if}
+				</div>
+				<p class="card-time">{#if view === 'card'}{formatTime(currentTimeMs)} / {/if}{formatTime(durationMs)}</p>
 			</div>
 		</div>
 	{/if}
 
 	{#if view !== 'intro'}
 	<header class="stage-toolbar" inert={view === 'card'}>
-		<img src={mark} width="24" height="24" alt="Oh MyGo Music" />
+		<span class="brand">Oh MyGo Music</span>
+		<span class="mode">{share.mode === 'clip' ? '片段' : '整首'}</span>
 		{#if card}
 			<button class="view-button" type="button" bind:this={cardButton} onclick={() => switchView('card')}>切回卡面</button>
 		{/if}
+		{@render originalLink()}
 		<StageSettings bind:style={stageStyle} bind:intensity={stageIntensity} bind:language={stageLanguage}
 			bind:sparks={stageSparks} bind:hotComments={stageHotComments} bind:open={settingsOpen}
 			{sparksAvailable} hasHotComments={Boolean(share.hotComments?.length)} />
-		<div class="stage-source">
-			<span>{share.mode === 'clip' ? '歌词片段' : '整首分享'}</span>
-			{#if share.sourceUrl}<a href={share.sourceUrl} target="_blank" rel="noreferrer">原曲</a>{/if}
-		</div>
 		{#if canFullscreen}
 			<button type="button" class="fullscreen-button" aria-label={fullscreen ? '退出全屏' : '全屏'}
 				title={fullscreen ? '退出全屏' : '全屏'} onclick={toggleFullscreen}>
@@ -387,8 +396,8 @@
 	<main class="stage" inert={view === 'card'}>
 		<section class="identity" aria-label="正在播放">
 			<div class="cover-frame">
-				{#if share.coverUrl}
-					<img src={share.coverUrl} alt={`${share.title}的封面`} />
+				{#if share.coverUrl && !missingCover}
+					<img src={share.coverUrl} alt="" onerror={() => { missingCover = true; }} />
 				{:else}
 					<div class="cover-placeholder" aria-label="暂无封面">
 						<svg viewBox="0 0 24 24" width="56" height="56" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
@@ -402,19 +411,14 @@
 
 			<div class="song-info">
 				<h1 title={share.title}>{share.title}</h1>
-				<p class="artists" title={share.artists}>{share.artists}</p>
-				<div class="share-info">
-					<span>{share.mode === 'clip' ? '歌词片段' : '整首分享'}</span>
-					{#if share.sourceUrl}
-						<a href={share.sourceUrl} target="_blank" rel="noreferrer">查看歌曲原页</a>
-					{/if}
-				</div>
+				{#if share.artists}<p class="artists" title={share.artists}>{share.artists}</p>{/if}
 			</div>
 
 			<div class="controls">
 				<div class="timeline">
 					<input
 						aria-label="播放进度"
+						aria-valuetext={formatTime(currentTimeMs) + " / " + formatTime(durationMs)}
 						type="range"
 						min="0"
 						max={durationMs}
@@ -503,300 +507,190 @@
 
 <style>
 	.player-shell {
-		--ink: #fff;
-		--muted: rgb(255 255 255 / 60%);
-		--accent: #fff;
-		--cover-size: clamp(180px, calc(100svh - 492px), 440px);
+		--edge: clamp(16px, 4vw, 64px);
+		--left: max(var(--edge), env(safe-area-inset-left));
+		--right: max(var(--edge), env(safe-area-inset-right));
+		--muted: rgb(255 255 255 / 75%);
 		position: relative;
 		isolation: isolate;
-		display: grid;
-		grid-template-rows: auto minmax(0, 1fr);
 		height: 100svh;
-		width: 100%;
+		height: 100dvh;
 		overflow: hidden;
+		background: #0c151b;
+		color: white;
+	}
+	.unavailable { overflow: auto; }
+	button, .original {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 8px;
 		box-sizing: border-box;
-		background: #0b0b0d;
-		color: var(--ink);
-		font-family: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', sans-serif;
-		line-height: 1.5;
+		min-height: 44px;
+		padding: 0 14px;
+		border: 0;
+		border-radius: 24px;
+		color: inherit;
+		background: none;
+		font: inherit;
+		font-size: 14px;
+		font-weight: 600;
+		white-space: nowrap;
+		text-decoration: none;
+		cursor: pointer;
 	}
-
-	.ambient {
-		position: absolute;
-		inset: -15%;
-		pointer-events: none;
-		background-size: cover;
-		background-position: center;
-		filter: blur(80px) brightness(0.55) saturate(1.35);
-		opacity: 0.65;
-		animation: drift 24s ease-in-out infinite alternate;
+	button:hover, .original:hover { background: rgb(255 255 255 / 12%); }
+	button:disabled, button[aria-disabled='true'] { opacity: .72; cursor: wait; }
+	button:focus-visible, a:focus-visible, input:focus-visible, .card-reader:focus-visible {
+		outline: 2px solid white;
+		outline-offset: 3px;
 	}
-
-	.ambient::after {
-		content: '';
-		position: absolute;
-		inset: 0;
-		background: linear-gradient(180deg, rgb(11 11 13 / 8%), rgb(11 11 13 / 50%));
+	.brand {
+		padding-left: 38px;
+		background: url('../assets/favicon.svg') left center / 27px no-repeat;
+		line-height: 30px;
+		font-size: 17px;
+		font-weight: 650;
+		letter-spacing: -.025em;
+		white-space: nowrap;
 	}
-
-	.unavailable { display: grid; place-content: center; height: 100%; padding: 0 24px; text-align: center; }
-	.unavailable img { justify-self: center; }
-	.unavailable h1 { margin-top: 16px; font-size: 2rem; }
-	.unavailable p { color: #c6c6d0; text-wrap: balance; }
+	.original { gap: 5px; font-weight: 500; }
 	.card-mode .stage-toolbar, .card-mode .stage { visibility: hidden; }
-	.card-mode .ambient { animation: none; filter: blur(64px) brightness(.55) saturate(1.65); }
+
+	/* 只给阅读区染色。卡面本身的纸色和排版由分享者决定。 */
 	.card-view:not([hidden]) {
+		--tone: var(--cover-tone, #568596);
+		--card: min(43vw, 52dvh, 500px);
 		position: absolute;
 		inset: 0;
 		display: grid;
-		grid-template-rows: auto minmax(0, 1fr) auto;
-		grid-template-columns: minmax(0, 1fr);
-		width: min(calc(100% - 36px), clamp(340px, 55dvh, 510px));
-		margin: auto;
-		padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom);
-	}
-	.card-header, .card-header span, .card-header a, .card-play {
-		display: flex;
+		grid-template-rows: max(54px, 7dvh) minmax(0, 1fr);
+		grid-template-columns: var(--card) minmax(0, 400px);
 		align-items: center;
-		gap: 10px;
+		justify-content: center;
+		column-gap: clamp(32px, 8vw, 128px);
+		padding: max(10px, env(safe-area-inset-top)) var(--right) max(7dvh, env(safe-area-inset-bottom)) var(--left);
+		background: radial-gradient(ellipse at 30% 37%, color-mix(in srgb, var(--tone) 47%, #0c151b), transparent 76%),
+			linear-gradient(140deg, color-mix(in srgb, var(--tone) 16%, #111920), #0b1015);
 	}
-	.card-header { justify-content: space-between; min-height: clamp(52px, 10.5dvh, 88px); padding: 0 3px; }
-	.card-header span {
-		padding-left: 34px;
-		background: url('../assets/favicon.svg') left center / 24px 24px no-repeat;
-		font-size: clamp(14px, 4.4vw, 18px);
-		font-weight: 600;
+	.card-view.square { --card: min(44vw, 68dvh, 554px); }
+	.card-header {
+		position: absolute;
+		inset: max(10px, env(safe-area-inset-top)) var(--right) auto var(--left);
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		min-height: 44px;
 	}
-	.card-header a, .card-hint { font-size: 13px; color: #dedde6; }
-	.card-header a { min-height: 44px; text-decoration: none; }
-	.card-header a:hover { text-decoration: underline; }
-	/* 短摘录保持画幅，超长双语卡单独滚动，不推走收听入口。 */
+	.card-header .original { margin-right: -8px; }
+	/* 长歌词、古籍单独滚动，播放入口不跟着纸张移走。 */
 	.card-reader {
+		grid-row: 2;
 		container-type: inline-size;
 		display: flex;
 		flex-direction: column;
+		min-height: 0;
+		max-height: 100%;
 		overflow: auto;
 		overscroll-behavior: contain;
 		scrollbar-width: thin;
-		border-radius: 5px;
+		border-radius: 6px;
+		box-shadow: 0 20px 52px #0004, 0 2px 5px #0002;
 	}
-	.card-reader:focus-visible { outline: 2px solid white; outline-offset: 3px; }
-	.card-actions { padding: clamp(10px, 4dvh, 36px) 6px clamp(12px, 6dvh, 52px); text-align: center; }
-	.card-actions .error { margin: 0 0 10px; color: #ffdad4; }
-	.card-play {
-		justify-content: center;
-		width: 100%;
-		min-height: clamp(46px, 7dvh, 56px);
-		border: 0;
-		border-radius: 999px;
-		background: #f9f8fc;
-		color: #17171e;
-		font: inherit;
-		font-size: 17px;
+	.card-actions {
+		grid-row: 2;
+		display: grid;
+		grid-template-columns: auto minmax(0, 1fr);
+		align-items: center;
+		gap: 0 20px;
+		min-width: 0;
+	}
+	.title, h1, .artists, .card-time { margin: 0; }
+	.title {
+		font-size: clamp(36px, 4.25vw, 68px);
 		font-weight: 700;
-		cursor: pointer;
+		letter-spacing: -.035em;
+		line-height: 1.16;
+		overflow-wrap: anywhere;
+		display: -webkit-box;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 3;
+		line-clamp: 3;
+		overflow: hidden;
 	}
-	.card-play:hover { background: white; }
-	.card-play:active { background: #e0dfea; }
-	.card-play[aria-disabled='true'] { cursor: wait; }
-	.card-hint { margin: clamp(10px, 3.1dvh, 26px) 0 10px; }
-	.view-button {
-		min-height: 44px;
-		border: 0;
-		border-radius: 999px;
-		padding: 0 12px;
-		font: inherit;
-		font-weight: 600;
-		font-size: 13px;
-		cursor: pointer;
-		background: rgb(15 15 24 / 54%);
-		color: #fff;
-	}
-	.view-button:hover { background: rgb(15 15 24 / 80%); }
-	.card-actions .view-button { margin-top: 10px; padding: 0 24px; }
-	@media (max-height: 600px) {
-		.card-hint { display: none; }
-		.card-actions { padding-block: 10px; }
-		.card-actions:has(.view-button) { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
-		.card-actions .view-button { margin-top: 0; }
-		.card-actions .error { grid-column: 1 / -1; }
-	}
+	.artists, .song-info h1 { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+	.artists { color: var(--muted); }
+	.track .artists { margin-top: 12px; font-size: clamp(17px, 1.6vw, 24px); }
+	.listen { display: flex; align-items: center; gap: 10px; margin-top: clamp(24px, 5dvh, 52px); }
+	.card-play, .play-button { background: #f9fbfc; color: #0c151b; }
+	.card-play { min-height: 54px; padding-inline: 32px; border-radius: 32px; gap: 12px; font-size: 17px; font-weight: 650; }
+	.card-play:hover, .play-button:hover { background: white; box-shadow: 0 3px 14px #0002; }
+	.view-button { background: rgb(255 255 255 / 9%); }
+	.view-button:hover { background: rgb(255 255 255 / 18%); }
+	.card-time { margin-top: clamp(24px, 5dvh, 52px); color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
+	.track, .card-actions .error { grid-column: 1 / -1; }
+	.card-actions:has(.view-button) .card-time { grid-column: 1 / -1; margin-top: 12px; }
+	.error { margin: 12px 0 0; font-size: 14px; line-height: 1.5; text-wrap: pretty; color: #ffd7cc; }
 
-	.stage-toolbar {
-		position: relative;
+	/* 顶栏和播控只叠在舞台边缘。留白不拦截歌词手势，显隐不改变舞台高度。 */
+	.stage, .rhythm-stage { position: absolute; inset: 0; overflow: hidden; }
+	.stage-toolbar, .identity {
+		position: absolute;
+		inset-inline: 0;
 		z-index: 1;
 		display: flex;
 		align-items: center;
-		flex-wrap: wrap;
-		gap: 8px 24px;
-		min-height: 56px;
-		padding: 0 max(72px, calc((100% - 1280px) / 2));
-		color: #fff;
 		box-sizing: border-box;
 	}
-
-	.stage-source {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-	}
-
-	.stage-source { margin-left: auto; gap: 14px; color: rgb(255 255 255 / 45%); font-size: 11px; }
-	.stage-source a { display: inline-flex; align-items: center; min-height: 44px; color: inherit; text-underline-offset: 4px; }
-
-	.stage {
-		position: relative;
-		display: grid;
-		grid-template-columns: max(280px, var(--cover-size)) minmax(0, 1fr);
-		gap: 72px;
-		width: 100%;
-		max-width: 1424px;
-		height: 100%;
-		margin: 0 auto;
-		padding: 72px 72px 44px;
-		box-sizing: border-box;
-		align-items: center;
-	}
-
-	.identity {
-		display: flex;
-		flex-direction: column;
-		min-width: 0;
-	}
-
-	.cover-frame {
-		width: var(--cover-size);
-		max-width: 100%;
-		aspect-ratio: 1;
-		flex-shrink: 0;
-		border-radius: 16px;
-		overflow: hidden;
-		background: rgb(255 255 255 / 6%);
-		box-shadow: 0 14px 40px rgb(0 0 0 / 25%);
-	}
-
-	.cover-frame img {
-		display: block;
-		width: 100%;
-		height: 100%;
-		object-fit: cover;
-	}
-
-	.cover-placeholder {
-		display: grid;
-		place-items: center;
-		width: 100%;
-		height: 100%;
-		color: rgb(255 255 255 / 25%);
-	}
-
-	.song-info {
-		margin-top: 36px;
-		min-width: 0;
-	}
-
-	h1 {
-		margin: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-		font-size: 22px;
-		font-weight: 700;
-		line-height: 1.35;
-		letter-spacing: -0.3px;
-	}
-
-	.artists {
-		margin: 4px 0 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-		font-size: 15px;
-		color: var(--muted);
-	}
-
-	.share-info {
-		display: flex;
-		align-items: center;
-		flex-wrap: wrap;
-		gap: 0 14px;
-		min-height: 32px;
-		color: rgb(255 255 255 / 45%);
-		font-size: 11px;
-	}
-
-	.share-info a {
-		display: inline-flex;
-		align-items: center;
-		min-height: 44px;
-		color: inherit;
-		text-decoration-color: rgb(255 255 255 / 25%);
-		text-underline-offset: 4px;
-	}
-
-	.share-info a:hover {
-		color: #fff;
-	}
-
-	.controls {
-		min-width: 0;
-	}
-
-	.time-row {
-		display: flex;
-		justify-content: space-between;
-		margin-top: -8px;
-		color: rgb(255 255 255 / 50%);
-		font-size: 11px;
-		font-variant-numeric: tabular-nums;
-	}
-
-	.transport {
-		display: flex;
-		justify-content: center;
-		margin: 14px 0 10px;
-	}
-
-	.play-button {
-		display: grid;
-		place-items: center;
-		width: 56px;
-		height: 56px;
-		border: 0;
-		border-radius: 12px;
-		padding: 0;
-		background: none;
-		color: #fff;
-		cursor: pointer;
-		transition: transform 120ms ease, opacity 120ms ease;
-	}
-
-	.play-button:hover {
-		opacity: 0.8;
-	}
-
-	.play-button:active {
-		transform: scale(0.94);
-	}
-
-	.play-button:disabled {
-		cursor: wait;
-		opacity: 0.45;
-	}
-
-	.volume-control {
-		display: flex;
-		align-items: center;
+	.stage-toolbar {
 		gap: 8px;
-		width: min(208px, 100%);
-		margin: 0 auto;
-		color: rgb(255 255 255 / 70%);
+		padding: max(10px, env(safe-area-inset-top)) var(--right) 22px var(--left);
 	}
-
-	.volume-control svg {
-		flex-shrink: 0;
+	/* 短屏上部分律动会把歌手名画到顶栏下方。仅虚化按钮背后，舞台继续铺满。 */
+	.stage-toolbar::before {
+		content: '';
+		position: absolute;
+		inset: 0;
+		z-index: -1;
+		background: #060b10ac;
+		backdrop-filter: blur(14px);
+		mask-image: linear-gradient(black calc(100% - 28px), transparent);
 	}
-
+	.mode { font-size: 12px; color: var(--muted); margin-right: auto; }
+	.fullscreen-button { padding: 0; width: 44px; }
+	.identity {
+		bottom: 0;
+		pointer-events: none;
+		gap: 14px;
+		padding: 32px var(--right) max(18px, env(safe-area-inset-bottom)) var(--left);
+		background: linear-gradient(transparent, #060b10b8 38%, #060b10e8);
+		display: grid;
+		grid-template-columns: 46px minmax(0, 1fr) 48px minmax(220px, 2fr) minmax(104px, 160px);
+	}
+	.player-shell:not(.controls-hidden) .identity :is(button, input, .volume-control) { pointer-events: auto; }
+	.controls-hidden :is(.stage-toolbar, .identity) { opacity: 0; pointer-events: none; }
+	.cover-frame {
+		width: 100%;
+		aspect-ratio: 1;
+		border-radius: 7px;
+		overflow: hidden;
+		background: rgb(255 255 255 / 12%);
+	}
+	.cover-frame img, .cover-placeholder { display: grid; place-items: center; width: 100%; height: 100%; object-fit: cover; }
+	.cover-placeholder svg { width: 52%; height: auto; }
+	.song-info { min-width: 0; }
+	.song-info h1 { font-size: 15px; font-weight: 650; line-height: 1.4; }
+	.song-info .artists { font-size: 13px; margin-top: 2px; }
+	.controls, .time-row { display: contents; }
+	.timeline { display: flex; align-items: center; gap: 12px; grid-column: 4; grid-row: 1; }
+	.time-row span { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12px; }
+	.time-row span:first-child { order: -1; }
+	.transport { grid-column: 3; grid-row: 1; }
+	.play-button { display: flex; width: 48px; height: 48px; padding: 0; border-radius: 50%; }
+	.play-button svg { width: 24px; }
+	.volume-control { display: flex; align-items: center; gap: 8px; margin-left: 10px; }
+	.volume-control svg { flex: none; }
+	.identity .error { grid-column: 1 / -1; margin: 0; text-align: center; }
 	input[type='range'] {
 		--fill: 0%;
 		display: block;
@@ -841,167 +735,60 @@
 		background: #fff;
 	}
 
-	/* 律动占满视口，顶栏和播放条叠在舞台上，显隐不会改变歌词构图。 */
-	.player-shell.stage-mode { --edge: clamp(16px, 3vw, 48px); display: block; height: 100dvh; }
-	.stage-mode .stage, .rhythm-stage { position: absolute; inset: 0; margin: 0; padding: 0; max-width: none; }
-	.stage-mode .stage { display: block; }
-	.rhythm-stage { overflow: hidden; }
-	.stage-mode .stage-toolbar, .stage-mode .identity {
-		position: absolute;
-		inset-inline: 0;
-		z-index: 1;
-		box-sizing: border-box;
-		padding-inline: max(var(--edge), env(safe-area-inset-left)) max(var(--edge), env(safe-area-inset-right));
-		transition: opacity 180ms ease;
-	}
-	.stage-mode .stage-toolbar {
-		top: 0;
-		padding-top: max(6px, env(safe-area-inset-top));
-		padding-bottom: 12px;
-		background: linear-gradient(to bottom, rgb(5 8 12 / 82%), transparent);
-	}
-	.stage-mode .identity {
-		bottom: 0;
-		/* 渐变留白下仍看得见 Monet 歌词，只有实际播放控件需要拦截点击。 */
-		pointer-events: none;
-		display: grid;
-		grid-template-columns: 44px minmax(0, 1fr) 56px minmax(120px, 208px);
-		align-items: center;
-		gap: 0 14px;
-		padding-top: 22px;
-		padding-bottom: max(12px, env(safe-area-inset-bottom));
-		background: linear-gradient(to top, rgb(5 8 12 / 90%), rgb(5 8 12 / 64%) 65%, transparent);
-	}
-	.stage-mode:not(.controls-hidden) .identity :is(input, button, .volume-control) { pointer-events: auto; }
-	.controls-hidden .stage-toolbar, .controls-hidden .identity {
-		opacity: 0;
-		pointer-events: none;
-	}
-	.fullscreen-button {
-		display: grid;
-		place-items: center;
-		width: 44px;
-		height: 44px;
-		border: 0;
-		border-radius: 50%;
-		background: transparent;
-		color: white;
-		cursor: pointer;
-	}
-	.fullscreen-button:hover { background: rgb(255 255 255 / 14%); }
-	.stage-mode .controls { display: contents; }
-	.stage-mode .timeline { grid-row: 1; grid-column: 1 / -1; }
-	.stage-mode .time-row { margin-top: -10px; margin-bottom: 8px; }
-	.stage-mode .cover-frame { width: 44px; grid-row: 2; grid-column: 1; border-radius: 8px; }
-	.stage-mode .song-info { grid-row: 2; grid-column: 2; margin: 0; }
-	.stage-mode .song-info h1 { font-size: 14px; }
-	.stage-mode .artists { font-size: 12px; margin-top: 2px; }
-	.stage-mode .share-info { display: none; }
-	.stage-mode .transport { grid-row: 2; grid-column: 3; margin: 0; }
-	.stage-mode .volume-control { grid-row: 2; grid-column: 4; width: 100%; }
-	.stage-mode .error { grid-row: 3; grid-column: 1 / -1; }
+	.sr-only { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }
 
-	.error {
-		margin: 8px 0 0;
-		color: #efb3ab;
-		font-size: 12px;
-		overflow-wrap: anywhere;
-	}
-
-	button:focus-visible,
-	a:focus-visible,
-	input:focus-visible {
-		outline: 2px solid rgb(255 255 255 / 85%);
-		outline-offset: 4px;
-	}
-
-	.sr-only {
-		position: absolute;
-		width: 1px;
-		height: 1px;
-		clip-path: inset(50%);
-		overflow: hidden;
-		white-space: nowrap;
-	}
-
-	@keyframes drift {
-		from { transform: translate(-2%, -1%) scale(1); }
-		to { transform: translate(3%, 2%) scale(1.08); }
-	}
-
-	@media (min-width: 761px) and (max-width: 1050px) {
-		.player-shell { --cover-size: clamp(180px, calc(100svh - 436px), 32vw); }
-		.stage { gap: 40px; padding-inline: 40px; }
-	}
-
-	@media (max-width: 760px) {
-		.stage-toolbar { padding: max(4px, env(safe-area-inset-top)) 20px 4px; gap: 0 8px; }
-		.stage-source { font-size: 10px; }
-		.stage {
-			grid-template-columns: minmax(0, 1fr);
-			grid-template-rows: max-content minmax(0, 1fr);
-			gap: 16px;
-			padding: max(20px, env(safe-area-inset-top)) 20px max(16px, env(safe-area-inset-bottom));
-		}
-
+	@media (max-width: 820px) {
+		.stage-toolbar { gap: 4px; }
+		.stage-toolbar .brand { width: 28px; font-size: 0; padding: 0; }
+		.stage-toolbar .original { padding-inline: 8px; }
 		.identity {
-			display: grid;
-			grid-template-columns: clamp(112px, 30vw, 140px) minmax(0, 1fr);
-			align-items: center;
-			gap: 12px 16px;
+			grid-template-columns: 42px minmax(0, 1fr) min(24vw, 140px) 48px;
+			gap: 0 12px;
+			padding-top: 22px;
+			background: linear-gradient(transparent, #060b10bc 36%, #060b10ed);
 		}
-
-		.cover-frame {
-			width: 100%;
-			border-radius: 12px;
-		}
-
-		.song-info {
-			margin: 0;
-		}
-
-		h1 {
-			font-size: 20px;
-			white-space: normal;
-			overflow-wrap: anywhere;
-			display: -webkit-box;
-			-webkit-box-orient: vertical;
-			-webkit-line-clamp: 2;
-			line-clamp: 2;
-		}
-
-		.artists { font-size: 13px; }
-		.share-info { gap: 0 8px; font-size: 10px; }
-
-		.controls {
-			display: grid;
-			grid-column: 1 / -1;
-			grid-template-columns: 56px minmax(0, 1fr);
-			align-items: center;
-			gap: 4px 20px;
-		}
-
 		.timeline { grid-column: 1 / -1; }
-		.transport { margin: 0; }
-		.volume-control { justify-self: end; margin: 0; }
-		.error { grid-column: 1 / -1; margin: 4px 0; }
-		.stage-mode .identity { grid-template-columns: 44px minmax(0, 1fr) 56px; gap: 0 12px; }
-		.stage-mode .volume-control { grid-row: 3; grid-column: 2 / -1; width: min(208px, 100%); }
-		.stage-mode .error { grid-row: 4; }
-		.stage-mode .song-info h1 { display: block; white-space: nowrap; }
+		.transport { grid-column: 4; grid-row: 2; }
+		.volume-control { margin-left: 0; }
+		.identity .error { margin-top: 8px; }
 	}
-
-	@media (max-width: 440px) {
-		.stage-toolbar:has(.view-button) { column-gap: 4px; }
-		.stage-toolbar .view-button { padding-inline: 8px; }
-		.stage-toolbar:has(.view-button) .stage-source { gap: 8px; }
+	@media (max-width: 400px) {
+		.stage-toolbar .mode { font-size: 0; }
+		.stage-toolbar .view-button { padding-inline: 10px; }
+		.volume-control { gap: 4px; }
+		.identity { gap: 0 9px; }
 	}
-	@media (max-width: 375px) {
-		.stage-toolbar:has(.view-button) .stage-source span { display: none; }
+	@media (max-width: 820px) and (orientation: portrait), (max-width: 519px) {
+		.card-view:not([hidden]) {
+			--card: min(100%, 440px, 48dvh);
+			grid-template-columns: minmax(0, 440px);
+			grid-template-rows: auto minmax(0, 1fr) auto;
+			row-gap: clamp(10px, 2.5dvh, 24px);
+			padding-bottom: max(clamp(16px, 4dvh, 38px), env(safe-area-inset-bottom));
+		}
+		.card-view.square:not([hidden]) { --card: min(100%, 440px, 60dvh); }
+		.card-header { grid-row: 1; position: static; }
+		.card-reader { width: var(--card); justify-self: center; }
+		.card-actions { grid-row: 3; display: flex; flex-direction: column; align-items: center; text-align: center; }
+		/* 单列不重复卡上的歌名，留足矮屏的阅读空间。 */
+		.track { display: none; }
+		.listen { margin-top: 0; }
+		.card-actions .error { margin: 0 0 10px; }
+		.card-play { min-height: 50px; padding-inline: 28px; }
+		.card-time, .card-actions:has(.view-button) .card-time { margin-top: 9px; font-size: 13px; }
 	}
-
-	@media (prefers-reduced-motion: reduce) {
-		.ambient { animation: none; }
-		.play-button, .stage-mode .stage-toolbar, .stage-mode .identity { transition: none; }
+	@media (min-width: 520px) and (max-height: 525px) and (orientation: landscape) {
+		.card-view:not([hidden]) { column-gap: 5vw; padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+		.title { -webkit-line-clamp: 2; line-clamp: 2; font-size: 28px; }
+		.track .artists { margin-top: 4px; font-size: 16px; }
+		.card-play { min-height: 46px; padding-inline: 16px; }
+		.listen, .card-time { margin-top: 14px; }
+	}
+	@media (prefers-reduced-motion: no-preference) {
+		button, a { transition: transform 150ms ease, background-color 150ms ease; }
+		button:active, a:active { transform: scale(.96); }
+		.stage-toolbar, .identity { transition: opacity 180ms ease; }
+		.card-view:not([hidden]) { animation: arrive 320ms ease-out; }
+		@keyframes arrive { from { opacity: 0; transform: translateY(5px); } }
 	}
 </style>

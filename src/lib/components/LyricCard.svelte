@@ -3,9 +3,10 @@
 	import type { lyricCard } from '../lyric-card';
 	import { sampleCoverTint } from '../shared-stage';
 
-	let { share, card }: {
+	let { share, card, tint = $bindable() }: {
 		share: ShareMetadata;
 		card: NonNullable<ReturnType<typeof lyricCard>>;
+		tint?: string;
 	} = $props();
 	const template = $derived(share.template);
 	const layout = $derived(card.layout);
@@ -13,10 +14,10 @@
 		['cinema', 'story', 'cyber', 'tiles'].includes(template) || layout.variant === 'night'
 	)));
 	let missing = $state(false);
-	let tint = $state<string>();
 
 	function sample(image: Element) {
-		if (!(image instanceof HTMLImageElement) || layout.palette) return;
+		// 分享者指定的纸色不变，外层背景仍取封面色。
+		if (!(image instanceof HTMLImageElement)) return;
 		try {
 			const canvas = document.createElement('canvas');
 			canvas.width = canvas.height = 12;
@@ -32,7 +33,7 @@
 
 <article class="sheet" class:square={share.cardSquare} class:dark class:instrumental={!card.lines.length}
 	data-template={template} data-variant={layout.variant} data-palette={layout.palette}
-	data-font={layout.font} data-align={layout.alignment} data-size={layout.textSize} style:--tint={tint}>
+	data-font={layout.font} data-align={layout.alignment} data-size={layout.textSize} style:--tint={layout.palette ? undefined : tint}>
 	{#if template === 'magazine'}
 		<div class="masthead" lang="en"><b>Lyric Journal</b><span>VOL. 01</span></div>
 	{:else if template === 'receipt'}
