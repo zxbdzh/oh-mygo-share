@@ -145,6 +145,19 @@ async function run() {
 			await until(() => audio.currentTime > .12 && get('.stage-toolbar .view-button'), '无声媒体未播放');
 			const back = get('.stage-toolbar .view-button');
 			check(document.activeElement === back && !get('.stage').inert, '舞台焦点错误');
+			// 程序化 click 会绕开命中测试；工具栏曾把面板和按钮一起设成了不可点击。
+			const hit = (element: HTMLElement) => {
+				const r = element.getBoundingClientRect();
+				return element.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+			};
+			const settings = get('[aria-haspopup="dialog"]');
+			check(hit(settings) && hit(back) && hit(get('.play-button')), '舞台控件被遮挡');
+			settings.click();
+			await until(() => get('dialog[open] select'), '设置面板未打开');
+			const done = get('dialog[open] button');
+			check(hit(done) && hit(get('dialog[open] select')), '设置面板点击穿透');
+			done.click();
+			await until(() => !get('dialog[open]'), '设置面板未关闭');
 			const start = audio.currentTime;
 			const before = { ...counts };
 			back.click();
@@ -170,6 +183,17 @@ async function run() {
 		try {
 			if (options.legacy) {
 				check(!target.querySelector('.card-play') && target.querySelector('[aria-label="律动"]'), '旧链接入口变化');
+				// 旧链接还没播放时，莫奈曾把歌名停在窄屏左边界外。
+				const frame = target.querySelector('iframe')!;
+				const title = target.querySelector('h1')!.textContent;
+				await until(() => {
+					const doc = frame.contentDocument;
+					if (!doc?.documentElement.dataset.held) return false;
+					const line = [...doc.querySelectorAll('div')].find(el => !el.childElementCount && el.textContent === title);
+					const box = line?.getBoundingClientRect();
+					return box && box.width > 0 && box.left >= 0 && box.right <= frame.clientWidth + 1;
+				}, '旧链接在暂停时裁掉了舞台歌名');
+				check(target.querySelector('audio')!.paused && counts.sessions === 0, '等待歌名就位时启动了播放');
 				target.querySelector<HTMLButtonElement>('[aria-label="播放"]')!.click();
 				await until(() => target.querySelector('audio')!.currentTime > 0, '旧链接不能播放');
 			} else {

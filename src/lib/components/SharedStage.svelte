@@ -23,6 +23,7 @@
 	let frameDocument = $state<Document | null>(null);
 	let epoch = 0;
 	let lastScene: ReturnType<typeof desktopScene> | undefined;
+	let introUntil = 0;
 	let lastPushedPosition = -1;
 	let lastPushedPlaying: boolean | undefined;
 	let sampledCover: string | undefined;
@@ -90,15 +91,19 @@
 				if (current.contentDocument?.documentElement?.dataset.stageError) { mountError(); return; }
 				if (!stage?.ohStage) return;
 				const changed = lastScene !== next;
+				if (lastScene?.mode !== next.mode) introUntil = next.mode === 'monet' ? performance.now() + 1250 : 0;
 				if (changed) { lastScene = next; epoch++; }
 				// Folia 在两次校时之间自己计时，播放中重发上次 timeupdate 的位置会把歌词拉回。
 				const position = playing && audio ? audio.currentTime * 1000 : currentTime;
-				// 暂停且位置没动时重推同一份时钟没有意义，Folia 自己也会停帧。
-				if (!changed && playing === lastPushedPlaying && position === lastPushedPosition) return;
+				// 莫奈的标题入场比舞台暂停后的 450ms 停帧窗口长。只在入场期唤醒已停的画面，
+				// 保持暂停时钟和原代次，省略歌词以免重新分词或重置当前行。
+				const settling = !playing && performance.now() < introUntil && current.contentDocument?.documentElement.dataset.held;
+				if (!changed && !settling && playing === lastPushedPlaying && position === lastPushedPosition) return;
 				lastPushedPlaying = playing;
 				lastPushedPosition = position;
 				const levels = playing && !reduced ? props.getLevels() : null;
-				stage.ohStage.update(changed ? { ...next, epoch } : null, { ...desktopClock(position, playing, levels), epoch });
+				const update = changed ? { ...next, epoch } : settling ? { ...next, lines: undefined, epoch } : null;
+				stage.ohStage.update(update, { ...desktopClock(position, playing, levels), epoch });
 			} catch {
 				mountError();
 			}
