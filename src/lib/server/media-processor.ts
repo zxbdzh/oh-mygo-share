@@ -1,18 +1,19 @@
 import { execFile } from 'node:child_process';
-import { copyFile, rm } from 'node:fs/promises';
+import { copyFile, readFile, rm, stat } from 'node:fs/promises';
 import { promisify } from 'node:util';
-import type { MediaProcessor } from './share-api';
+import type { MediaProcessor, ShareMetadata } from './share-api';
 
 const execute = promisify(execFile);
 
+function isFullMp3(metadata: ShareMetadata, mimeType: string): boolean {
+	return metadata.mode === 'full' && mimeType === 'audio/mpeg';
+}
+
 let warming = false;
 
-/**
- * 预热 ffprobe：慢磁盘上首次加载二进制和共享库要几十秒，而热起来后只要百毫秒级。
- * 下载或上传音频时并行调用，等媒体真正开始时通常已经读完缓存。失败不影响处理。
- */
-export function warmMediaProbe(): void {
-	if (warming) return;
+// 整曲 MP3 先在进程内校验，不能为它额外启动一次耗时的冷预热。
+export function warmMediaProbe(metadata: ShareMetadata, mimeType: string): void {
+	if (warming || isFullMp3(metadata, mimeType)) return;
 	warming = true;
 	execFile(
 		process.env.FFPROBE_PATH ?? 'ffprobe',
@@ -47,10 +48,7 @@ type ProbeResult = { format?: { duration?: string; format_name?: string }; strea
 
 const containerNames: Record<string, string> = { aac: 'aac', flac: 'flac', m4a: 'mp4', mp3: 'mp3', ogg: 'ogg', wav: 'wav' };
 
-export const processMediaFile: MediaProcessor = async (inputPath, outputPath, metadata, inputMimeType) => {
-	const extension = supportedTypes[inputMimeType];
-	if (!extension) throw new Error('unsupported_media_type');
-
+async function probeSourceDurationMs(inputPath: string, extension: string): Promise<number> {
 	const source = await probe(inputPath);
 	const sourceDurationMs = durationMs(source);
 	if (!source.streams?.some((stream) => stream.codec_type === 'audio')) {
@@ -58,6 +56,15 @@ export const processMediaFile: MediaProcessor = async (inputPath, outputPath, me
 	}
 	if (!source.format?.format_name?.split(',').includes(containerNames[extension])) throw new Error('media_type_mismatch');
 	if (source.streams.some((stream) => stream.codec_type !== 'audio' && !(stream.codec_type === 'video' && stream.disposition?.attached_pic === 1))) throw new Error('unsupported_media_stream');
+	return sourceDurationMs;
+}
+
+export const processMediaFile: MediaProcessor = async (inputPath, outputPath, metadata, inputMimeType) => {
+	const extension = supportedTypes[inputMimeType];
+	if (!extension) throw new Error('unsupported_media_type');
+
+	const measured = isFullMp3(metadata, inputMimeType) ? await indexedMp3DurationMs(inputPath) : undefined;
+	const sourceDurationMs = measured ?? await probeSourceDurationMs(inputPath, extension);
 
 	if (metadata.mode === 'full') {
 		await copyFile(inputPath, outputPath);
@@ -122,6 +129,51 @@ export const processMediaFile: MediaProcessor = async (inputPath, outputPath, me
 		throw error;
 	}
 };
+
+// 只认带 Info/Xing 索引、无 CRC 的 MPEG-1 Layer III。无法完整核对时仍交给 ffprobe。
+async function indexedMp3DurationMs(path: string): Promise<number | undefined> {
+	// 输入已写完；限制一次读入的大小，避免大文件占用 NAS 内存或长时间阻塞事件循环。
+	if ((await stat(path)).size > 16 * 1024 * 1024) return;
+	const data = await readFile(path);
+	let start = 0;
+	if (data.toString('latin1', 0, 3) === 'ID3') {
+		if (data.length < 10 || (data[3] !== 3 && data[3] !== 4) || data[4] !== 0 || data[5] !== 0) return;
+		// ID3v2 长度每字节只使用低七位，不含标签头本身。
+		let size = 0;
+		for (const part of data.subarray(6, 10)) {
+			if (part >= 128) return;
+			size = size * 128 + part;
+		}
+		start = 10 + size;
+	}
+
+	if (start + 4 > data.length) return;
+	const mono = (data[start + 3] >> 6) === 3;
+	const index = start + 4 + (mono ? 17 : 32);
+	if (index + 16 > data.length) return;
+	const tag = data.toString('latin1', index, index + 4);
+	const flags = data.readUInt32BE(index + 4);
+	if ((tag !== 'Info' && tag !== 'Xing') || (flags & 3) !== 3 || flags > 15) return;
+	const frames = data.readUInt32BE(index + 8);
+	if (frames < 2 || data.readUInt32BE(index + 12) !== data.length - start) return;
+
+	const kbps = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+	const rate = (data[start + 2] >> 2) & 3;
+	const hz = [44100, 48000, 32000][rate];
+	if (!hz) return;
+	// 索引帧不计入播放时长。沿实际帧边界走到文件末尾，不能只信索引或客户端时长。
+	let pos = start;
+	for (let i = 0; i <= frames; i++) {
+		if (pos + 4 > data.length || data[pos] !== 0xff || data[pos + 1] !== 0xfb) return;
+		const format = data[pos + 2];
+		const bitrate = kbps[format >> 4];
+		if (!bitrate || ((format >> 2) & 3) !== rate) return;
+		if (((data[pos + 3] >> 6) === 3) !== mono || (data[pos + 3] & 3) === 2) return;
+		pos += Math.floor(144000 * bitrate / hz) + ((format >> 1) & 1);
+	}
+	if (pos !== data.length) return;
+	return Math.round(frames * 1152 * 1000 / hz);
+}
 
 async function probe(path: string): Promise<ProbeResult> {
 	const { stdout } = await execute(

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { copyFile, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { createServer, type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -1312,6 +1313,33 @@ describe('remote audio download', () => {
 			expect(detail.metadata).not.toHaveProperty('audioHeaders');
 			expect(seen[0]?.referer).toBe('https://music.example/');
 			expect(seen[0]?.['user-agent']).toBe('MyGo/1.0');
+		} finally {
+			await api.close();
+			server.close();
+		}
+	});
+
+	// 代下和校验可能先于封面完成，已发布的分享只能补齐创建时指定的那张封面。
+	it('accepts only the promised cover when remote audio finishes first', async () => {
+		const { server, port } = await serveAudio((_, response) => response.end('audio'));
+		const { api } = createApi();
+		try {
+			const cover = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]);
+			const created = await createRemote(api, {
+				...metadata, audioUrl: `http://127.0.0.1:${port}/song.mp3`, audioType: 'mp3',
+				coverHash: createHash('sha256').update(cover).digest('hex')
+			}, 'late-cover');
+			const { id } = await created.json();
+			const ready = await waitForStatus(api, id, 'ready');
+			expect(ready.status).toBe('ready');
+			const upload = (body: Uint8Array<ArrayBuffer>) => api.fetch(new Request(`http://share.test/api/shares/${id}/cover`, {
+				method: 'PUT', headers: { authorization: 'Bearer local-test-token', 'content-type': 'image/png' }, body
+			}));
+			expect((await upload(cover.slice(0, 8))).status).toBe(409);
+			expect((await upload(cover)).status).toBe(201);
+			const token = ready.url.split('/').at(-1);
+			const page = await api.fetch(new Request(`http://share.test/api/public/${token}`));
+			expect(await page.json()).toMatchObject({ coverUrl: `/api/public/${token}/cover`, expiresAt: ready.expiresAt });
 		} finally {
 			await api.close();
 			server.close();

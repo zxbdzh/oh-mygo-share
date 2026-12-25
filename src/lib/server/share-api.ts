@@ -244,9 +244,12 @@ export function createShareApi(options: ShareApiOptions) {
 		UPDATE shares SET status = 'awaiting_upload', input_mime_type = NULL, error_code = NULL, updated_at = ?
 		WHERE id = ? AND status = 'fetching'
 	`);
-	const setCover = db.prepare<[string, string, string, string, string]>(`
-		UPDATE shares SET cover_path = ?, cover_mime_type = ?, cover_hash = ?, updated_at = ?
-		WHERE id = ? AND status IN ('awaiting_upload', 'fetching', 'processing', 'failed') AND cover_path IS NULL
+	const setCover = db.prepare<{ id: string; path: string; mimeType: string; hash: string; at: string }>(`
+		UPDATE shares SET cover_path = @path, cover_mime_type = @mimeType, cover_hash = @hash, updated_at = @at
+		WHERE id = @id AND cover_path IS NULL AND (
+			status IN ('awaiting_upload', 'fetching', 'processing', 'failed') OR
+			(status = 'ready' AND expires_at > @at AND json_extract(metadata_json, '$.coverHash') = @hash)
+		)
 	`);
 	const revokeShare = db.prepare<[string, string, string]>(`
 		UPDATE shares SET status = 'revoked', revoked_at = ?, updated_at = ?
@@ -595,8 +598,7 @@ export function createShareApi(options: ShareApiOptions) {
 			return;
 		}
 		try {
-			// 与下载并行预热 ffprobe，媒体开始处理时缓存通常已经热了。
-			warmProbe();
+			warmProbe(metadata, mimeType);
 			const bytes = await downloadRemoteAudio(audio, inputPath, admitted.maxBytes, options.allowPrivateAudioHosts === true);
 			if (bytes === 0) throw new Error('empty_audio');
 			setProcessing.run(now().toISOString(), id);
@@ -674,8 +676,6 @@ export function createShareApi(options: ShareApiOptions) {
 			return json({ error: 'upload_too_large' }, 413);
 		}
 		if (!request.body) return json({ error: 'missing_audio' }, 400);
-		// 上传本身要花几秒到几十秒，同时把 ffprobe 读进缓存。
-		warmProbe();
 		const admitted = await reserveJob(contentLength);
 		if (admitted instanceof Response) return admitted;
 		const releaseReservation = admitted.release;
@@ -687,10 +687,12 @@ export function createShareApi(options: ShareApiOptions) {
 
 		const inputPath = join(options.mediaDirectory, `.${id}.upload`);
 		try {
+			const metadata = JSON.parse(row.metadata_json) as ShareMetadata;
+			warmProbe(metadata, mimeType);
 			const uploadedBytes = await writeBoundedUpload(request.body, inputPath, admitted.maxBytes);
 			if (uploadedBytes === 0) throw new Error('empty_audio');
 			setProcessing.run(now().toISOString(), id);
-			trackProcessing(processUpload(id, inputPath, mimeType, JSON.parse(row.metadata_json) as ShareMetadata).finally(releaseReservation));
+			trackProcessing(processUpload(id, inputPath, mimeType, metadata).finally(releaseReservation));
 			return json({ id, status: 'processing' }, 202);
 		} catch (error) {
 			releaseReservation();
@@ -707,8 +709,12 @@ export function createShareApi(options: ShareApiOptions) {
 	async function uploadCover(request: Request, id: string): Promise<Response> {
 		const row = findById.get({ id }) as ShareRow | undefined;
 		if (!row) return json({ error: 'not_found' }, 404);
-		// 代下很快会进入 processing；封面与音频解耦，处理完成前上传都该收下。
-		if (row.status !== 'awaiting_upload' && row.status !== 'fetching' && row.status !== 'processing' && row.status !== 'failed') {
+		// 音频可能抢在封面前就绪；只收创建时约定的封面，落库时再检查一次过期与撤销。
+		const expectedHash = (JSON.parse(row.metadata_json) as ShareMetadata).coverHash;
+		const acceptsCover = (share: ShareRow) => share.status === 'ready'
+			? expectedHash && share.expires_at && share.expires_at > now().toISOString()
+			: ['awaiting_upload', 'fetching', 'processing', 'failed'].includes(share.status);
+		if (!acceptsCover(row)) {
 			return json({ error: 'cover_not_allowed' }, 409);
 		}
 
@@ -740,10 +746,10 @@ export function createShareApi(options: ShareApiOptions) {
 			}
 			const hash = createHash('sha256').update(bytes).digest('hex');
 			const current = findById.get({ id }) as ShareRow | undefined;
-			if (!current || (current.status !== 'awaiting_upload' && current.status !== 'fetching' &&
-				current.status !== 'processing' && current.status !== 'failed')) {
+			if (!current || !acceptsCover(current)) {
 				return json({ error: 'cover_not_allowed' }, 409);
 			}
+			if (expectedHash && hash !== expectedHash) return json({ error: 'cover_conflict' }, 409);
 			if (current.cover_hash) {
 				return current.cover_hash === hash
 					? json({ id, status: 'cover_uploaded' }, 200)
@@ -756,7 +762,7 @@ export function createShareApi(options: ShareApiOptions) {
 			} catch (error) {
 				if (!(isNodeError(error) && error.code === 'EEXIST')) throw error;
 			}
-			if (setCover.run(coverPath, mimeType, hash, now().toISOString(), id).changes !== 1) {
+			if (setCover.run({ id, path: coverPath, mimeType, hash, at: now().toISOString() }).changes !== 1) {
 				const winner = findById.get({ id }) as ShareRow | undefined;
 				if (winner?.cover_hash === hash) {
 					return json({ id, status: 'cover_uploaded' }, 200);

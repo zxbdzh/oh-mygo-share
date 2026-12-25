@@ -37,7 +37,7 @@ Oh MyGo Music 的独立自托管听歌分享服务。分享者上传音频副本
 - `POST /api/shares/reuse`：查找相同完整分享内容的有效链接；请求体与创建接口一致，命中返回详情，未命中返回 204，不延长有效期。
 - `GET /api/shares`：列出分享；可选 `limit` 为 1–100。
 - `GET /api/shares/:id`：读取处理状态，完成后返回听歌链接。
-- `PUT /api/shares/:id/cover`：在音频上传前上传 JPEG、PNG 或 WebP 封面。
+- `PUT /api/shares/:id/cover`：在音频上传前上传 JPEG、PNG 或 WebP 封面。若音频先处理完，链接有效期内仅可补传与创建时 `coverHash` 一致的封面，不延长有效期。
 - `PUT /api/shares/:id/audio`：上传所选音频；校验及片段裁剪成功后才发布链接。
 - `DELETE /api/shares/:id`：撤销分享。
 
@@ -64,4 +64,4 @@ npm run build
 - `SHARE_MAX_CONCURRENT_JOBS`：同时处理数量，默认 2。繁忙时返回 HTTP 429 与 `Retry-After`。
 - `SHARE_MAX_DURATION_MS`：处理结果的实测时长上限，默认 24 小时。
 
-片段模式对选定区间解码重编码，整曲模式在校验实际容器与时长后保留原始音频。能否播放仍取决于接收者浏览器支持的编码格式。请只分享有权传播的内容，并按实际环境验证镜像构建、宿主卷权限和 HTTPS 配置。
+片段模式对选定区间解码重编码，整曲模式在校验实际容器与时长后保留原始音频。常见带索引的 MP3 整曲会直接核对帧数、帧边界和文件长度；无法确认时仍使用 ffprobe。能否播放仍取决于接收者浏览器支持的编码格式。请只分享有权传播的内容，并按实际环境验证镜像构建、宿主卷权限和 HTTPS 配置。

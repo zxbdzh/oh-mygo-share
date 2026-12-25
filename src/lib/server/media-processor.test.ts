@@ -1,9 +1,9 @@
 import { execFile, spawnSync } from 'node:child_process';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { processMediaFile } from './media-processor';
 import type { ShareMetadata } from './share-api';
 
@@ -16,6 +16,38 @@ const mediaToolsAvailable = [ffmpeg, ffprobe].every((tool) => {
 });
 
 describe('media processing', () => {
+	// NAS 冷启动探测工具可超过一分钟；整曲要能独立验帧，不能信任请求时长或只看文件头。
+	it.skipIf(!mediaToolsAvailable)('checks an indexed full MP3 without starting ffprobe', async () => {
+		const directory = await mkdtemp(join(tmpdir(), 'oh-mygo-share-mp3-'));
+		try {
+			const source = join(directory, 'input.mp3');
+			const output = join(directory, 'full.mp3');
+			await execute(ffmpeg, [
+				'-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo',
+				'-t', '141', '-c:a', 'libmp3lame', '-b:a', '128k', source
+			]);
+			const metadata: ShareMetadata = {
+				title: 'Silence', artists: 'Test', sourceId: 'catalog', trackId: 'sample', quality: 'standard',
+				template: 'cinema', cardSquare: false, mode: 'full', durationMs: 1, lyrics: [], selectedLineIndexes: []
+			};
+			vi.stubEnv('FFPROBE_PATH', join(directory, 'unavailable'));
+			const result = await processMediaFile(source, output, metadata, 'audio/mpeg');
+			expect(result.mimeType).toBe('audio/mpeg');
+			expect(Math.abs(result.durationMs - 141_000)).toBeLessThan(60);
+			const bytes = await readFile(source);
+			expect((await readFile(output)).equals(bytes)).toBe(true);
+
+			// 保持索引、文件长度和首尾不变，破坏中间的帧同步字，不能直接放行。
+			const middle = Math.floor(bytes.length / 2);
+			bytes.fill(0, middle, middle + 1024);
+			await writeFile(source, bytes);
+			await expect(processMediaFile(source, join(directory, 'bad.mp3'), metadata, 'audio/mpeg')).rejects.toThrow();
+		} finally {
+			vi.unstubAllEnvs();
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+
 	it.skipIf(!mediaToolsAvailable)('stores only the requested continuous clip with its measured duration', async () => {
 		const directory = await mkdtemp(join(tmpdir(), 'oh-mygo-share-media-'));
 		try {
