@@ -49,6 +49,7 @@ const remoteHeaderNames = new Set(['referer', 'user-agent', 'origin', 'accept', 
 // 根字段沿用既有协议；defaultView 只为旧客户端兼容接收，仍不进入快照。
 const metadataFields = new Set([
 	'title', 'artists', 'sourceId', 'accountId', 'trackId', 'playbackId', 'quality',
+	'albumTracks',
 	'template', 'cardSquare', 'cardLayout', 'mode', 'durationMs', 'lyrics', 'selectedLineIndexes',
 	'hotComments', 'clipStartMs', 'clipEndMs', 'fadeInMs', 'fadeOutMs', 'sourceUrl', 'coverHash',
 	'stageStyle', 'stageAppearance', 'stageTheme', 'stageBg', 'stageTuning', 'stageBgTuning',
@@ -70,6 +71,7 @@ export type ShareMetadata = ShareStageSnapshot & {
 	sourceId: string;
 	accountId?: string;
 	trackId: string;
+	albumTracks?: Array<{ trackId: string; title: string; artists: string; durationMs: number }>;
 	playbackId?: string;
 	quality: 'standard' | 'high' | 'lossless';
 	template: ShareTemplate;
@@ -159,6 +161,7 @@ export function createShareApi(options: ShareApiOptions) {
 		)
 	`);
 	for (const statement of [
+		'ALTER TABLE shares ADD COLUMN album_media TEXT',
 		'ALTER TABLE shares ADD COLUMN input_mime_type TEXT',
 		'ALTER TABLE shares ADD COLUMN error_code TEXT',
 		'ALTER TABLE shares ADD COLUMN cover_path TEXT',
@@ -217,23 +220,25 @@ export function createShareApi(options: ShareApiOptions) {
 			@id, @publicToken, @status, @metadata, @idempotencyKey, @requestHash, @createdAt, @createdAt
 		)
 	`);
-	const reserveUpload = db.prepare<[string, string, string]>(
-		"UPDATE shares SET status = 'uploading', input_mime_type = ?, error_code = NULL, updated_at = ? WHERE id = ? AND status IN ('awaiting_upload', 'failed')"
+	// 等待容量期间上一份上传可能已经提交，预留时再次校验序号，防止重试写到下一首。
+	const reserveUpload = db.prepare<[string, string, string, number]>(
+		`UPDATE shares SET status = 'uploading', input_mime_type = ?, error_code = NULL, updated_at = ?
+		 WHERE id = ? AND status IN ('awaiting_upload', 'failed') AND coalesce(json_array_length(album_media), 0) = ?`
 	);
 	const setProcessing = db.prepare<[string, string]>(
 		"UPDATE shares SET status = 'processing', updated_at = ? WHERE id = ? AND status IN ('uploading', 'fetching')"
 	);
-	const setReady = db.prepare<[string, string, number, string, string, string]>(`
-		UPDATE shares
-		SET status = 'ready', media_path = ?, mime_type = ?, input_mime_type = NULL, duration_ms = ?, expires_at = ?, updated_at = ?, error_code = NULL
-		WHERE id = ? AND status = 'processing'
+	const setReady = db.prepare(`
+		UPDATE shares SET status = @status, media_path = @path, mime_type = @mime, album_media = @files,
+		input_mime_type = NULL, duration_ms = @duration, expires_at = @expiry, updated_at = @at, error_code = NULL
+		WHERE id = @id AND status = 'processing'
 	`);
 	const markFailed = db.prepare<[string, string, string]>(`
 		UPDATE shares SET status = 'failed', input_mime_type = NULL, error_code = ?, updated_at = ?
 		WHERE id = ? AND status = 'processing'
 	`);
 	const findInterruptedJobs = db.prepare(
-		"SELECT id, status, input_mime_type, metadata_json FROM shares WHERE status IN ('uploading', 'fetching', 'processing')"
+		"SELECT id, status, input_mime_type, metadata_json, album_media FROM shares WHERE status IN ('uploading', 'fetching', 'processing')"
 	);
 	const resetInterruptedUpload = db.prepare<[string, string]>(`
 		UPDATE shares SET status = 'awaiting_upload', input_mime_type = NULL, error_code = NULL, updated_at = ?
@@ -286,7 +291,7 @@ export function createShareApi(options: ShareApiOptions) {
 		WHERE closed_at IS NULL AND last_active_at <= ?
 	`);
 	const findTerminalShares = db.prepare(
-		"SELECT id, media_path, cover_path FROM shares WHERE status IN ('revoked', 'expired') AND (media_path IS NOT NULL OR cover_path IS NOT NULL)"
+		"SELECT id, media_path, cover_path, album_media FROM shares WHERE status IN ('revoked', 'expired') AND (media_path IS NOT NULL OR cover_path IS NOT NULL OR album_media IS NOT NULL)"
 	);
 	const activeSessionExists = db.prepare<[string, string]>(`
 		SELECT 1 FROM listen_sessions
@@ -294,7 +299,7 @@ export function createShareApi(options: ShareApiOptions) {
 		LIMIT 1
 	`);
 	const clearShareFiles = db.prepare<[string, string]>(`
-		UPDATE shares SET media_path = NULL, cover_path = NULL, updated_at = ?
+		UPDATE shares SET album_media = NULL, media_path = NULL, cover_path = NULL, updated_at = ?
 		WHERE id = ? AND status IN ('revoked', 'expired')
 	`);
 
@@ -657,9 +662,19 @@ export function createShareApi(options: ShareApiOptions) {
 		});
 	}
 
+	function uploadPath(id: string, files: AlbumFile[]) {
+		// 上传完成和临时文件回收可能交错，下一首不能复用上一首的输入文件。
+		return join(options.mediaDirectory, `.${id}${files.length ? '-' + files.length : ''}.upload`);
+	}
 	async function uploadAudio(request: Request, id: string): Promise<Response> {
 		const row = findById.get({ id }) as ShareRow | undefined;
 		if (!row) return json({ error: 'not_found' }, 404);
+		const metadata = JSON.parse(row.metadata_json) as ShareMetadata;
+		const files = albumFiles(row);
+		const index = new URL(request.url).searchParams.get('track');
+		if (metadata.albumTracks ? index !== String(files.length) || files.length >= metadata.albumTracks.length : index !== null) {
+			return json({ error: 'unexpected_track' }, 409);
+		}
 		if (row.status !== 'awaiting_upload' && row.status !== 'failed') {
 			return json({ error: 'upload_not_allowed' }, 409);
 		}
@@ -677,18 +692,17 @@ export function createShareApi(options: ShareApiOptions) {
 		if (admitted instanceof Response) return admitted;
 		const releaseReservation = admitted.release;
 
-		if (reserveUpload.run(mimeType, now().toISOString(), id).changes !== 1) {
+		if (reserveUpload.run(mimeType, now().toISOString(), id, files.length).changes !== 1) {
 			releaseReservation();
 			return json({ error: 'upload_not_allowed' }, 409);
 		}
 
-		const inputPath = join(options.mediaDirectory, `.${id}.upload`);
+		const inputPath = uploadPath(id, files);
 		try {
-			const metadata = JSON.parse(row.metadata_json) as ShareMetadata;
 			const uploadedBytes = await writeBoundedUpload(request.body, inputPath, admitted.maxBytes);
 			if (uploadedBytes === 0) throw new Error('empty_audio');
 			setProcessing.run(now().toISOString(), id);
-			trackProcessing(processUpload(id, inputPath, mimeType, metadata).finally(releaseReservation));
+			trackProcessing(processUpload(id, inputPath, mimeType, metadata, files).finally(releaseReservation));
 			return json({ id, status: 'processing' }, 202);
 		} catch (error) {
 			releaseReservation();
@@ -780,12 +794,13 @@ export function createShareApi(options: ShareApiOptions) {
 		id: string,
 		inputPath: string,
 		mimeType: string,
-		metadata: ShareMetadata
+		metadata: ShareMetadata,
+		files: AlbumFile[] = []
 	): Promise<void> {
 		// 重启恢复的持久任务也经过同一个并发门禁，避免一次拉起全部 FFmpeg。
 		if (runningProcessors >= maxConcurrentJobs) await new Promise<void>((resolve) => processorWaiters.push(resolve));
 		else runningProcessors++;
-		const outputPath = join(options.mediaDirectory, `${id}${mediaExtension(mimeType)}`);
+		const outputPath = join(options.mediaDirectory, `${id}${metadata.albumTracks ? '-' + files.length : ''}${mediaExtension(mimeType)}`);
 		try {
 			const processed = await mediaProcessor(inputPath, outputPath, metadata, mimeType);
 			const outputStat = await stat(outputPath);
@@ -802,14 +817,16 @@ export function createShareApi(options: ShareApiOptions) {
 
 			const timestamp = now();
 			const expiresAt = new Date(timestamp.getTime() + 24 * 60 * 60 * 1000).toISOString();
-			const updated = setReady.run(
-				outputPath,
-				processed.mimeType,
-				processed.durationMs,
-				expiresAt,
-				timestamp.toISOString(),
-				id
-			).changes;
+			if (metadata.albumTracks) files.push({ path: outputPath, mimeType: processed.mimeType, durationMs: processed.durationMs });
+			const duration = metadata.albumTracks ? files.reduce((sum, file) => sum + file.durationMs, 0) : processed.durationMs;
+			if (duration > (options.maxAudioDurationMs ?? maxDurationMs)) throw new Error('album_too_long');
+			// 在同一次写入中记录曲目和发布状态。最后一首之前既没有公开链接，也不能创建会话。
+			const complete = !metadata.albumTracks || files.length === metadata.albumTracks.length;
+			const updated = setReady.run({
+				status: complete ? 'ready' : 'awaiting_upload', duration, expiry: complete ? expiresAt : null,
+				path: metadata.albumTracks ? null : outputPath, mime: metadata.albumTracks ? null : processed.mimeType,
+				files: metadata.albumTracks ? JSON.stringify(files) : null, at: timestamp.toISOString(), id
+			}).changes;
 			if (updated === 0) {
 				await rm(outputPath, { force: true });
 				await cleanupTerminalMedia();
@@ -842,6 +859,11 @@ export function createShareApi(options: ShareApiOptions) {
 		if (accessError) return accessError;
 
 		const metadata = JSON.parse(row.metadata_json) as ShareMetadata;
+		const files = albumFiles(row);
+		// 公开页只需要曲序与实测时长，不下发来源 ID、文件路径或其他管理字段。
+		const albumTracks = metadata.albumTracks?.map(({ title, artists }, i) => ({
+			title, artists, durationMs: files[i].durationMs
+		}));
 		const selected = new Set(metadata.selectedLineIndexes);
 		const sourceLyrics = metadata.lyrics.flatMap((source, index) => {
 			const clipped = metadata.mode === 'clip'
@@ -880,6 +902,7 @@ export function createShareApi(options: ShareApiOptions) {
 			...parseStageSnapshot(metadata),
 			mode: metadata.mode,
 			durationMs: row.duration_ms,
+			...(albumTracks ? { albumTracks } : {}),
 			lyrics,
 			...(metadata.hotComments?.length ? { hotComments: metadata.hotComments } : {}),
 			...(row.cover_path ? { coverUrl: `/api/public/${token}/cover` } : {}),
@@ -958,10 +981,15 @@ export function createShareApi(options: ShareApiOptions) {
 		if (!session) return json({ error: 'session_expired' }, 410);
 
 		const row = findByPublicToken.get({ token }) as ShareRow | undefined;
-		if (!row?.media_path || !row.mime_type) return json({ error: 'media_unavailable' }, 404);
+		if (!row) return json({ error: 'media_unavailable' }, 404);
+		const index = url.searchParams.get('track') ?? '0';
+		if (!/^(0|[1-9]\d{0,2})$/.test(index)) return json({ error: 'invalid_track' }, 400);
+		const file = row.album_media ? albumFiles(row)[Number(index)] :
+			index === '0' ? { path: row.media_path, mimeType: row.mime_type } : undefined;
+		if (!file?.path || !file.mimeType) return json({ error: 'media_unavailable' }, 404);
 		let mediaStat;
 		try {
-			mediaStat = await stat(row.media_path);
+			mediaStat = await stat(file.path);
 		} catch {
 			return json({ error: 'media_unavailable' }, 404);
 		}
@@ -977,13 +1005,13 @@ export function createShareApi(options: ShareApiOptions) {
 
 		const start = range?.start ?? 0;
 		const end = range?.end ?? mediaStat.size - 1;
-		const stream = createReadStream(row.media_path, { start, end });
+		const stream = createReadStream(file.path, { start, end });
 		const headers = new Headers({
 			'accept-ranges': 'bytes',
 			'cache-control': 'no-store',
-			'content-type': row.mime_type,
+			'content-type': file.mimeType,
 			'content-length': String(end - start + 1),
-			'etag': `"${row.id}-${mediaStat.size}"`
+			'etag': `"${row.id}-${index}-${mediaStat.size}"`
 		});
 		if (range) headers.set('content-range', `bytes ${start}-${end}/${mediaStat.size}`);
 		return new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>, {
@@ -1059,11 +1087,12 @@ export function createShareApi(options: ShareApiOptions) {
 			id: string;
 			status: string;
 			input_mime_type: string | null;
+			album_media: string | null;
 			metadata_json: string;
 		}>;
 
 		for (const row of rows) {
-			const inputPath = join(options.mediaDirectory, `.${row.id}.upload`);
+			const inputPath = uploadPath(row.id, albumFiles(row));
 			if (row.status === 'uploading') {
 				await rm(inputPath, { force: true }).catch(() => undefined);
 				resetInterruptedUpload.run(timestamp, row.id);
@@ -1090,7 +1119,7 @@ export function createShareApi(options: ShareApiOptions) {
 						row.id,
 						inputPath,
 						row.input_mime_type,
-						JSON.parse(row.metadata_json) as ShareMetadata
+						JSON.parse(row.metadata_json) as ShareMetadata, albumFiles(row)
 					)
 				);
 			} catch {
@@ -1108,17 +1137,23 @@ export function createShareApi(options: ShareApiOptions) {
 			UPDATE shares SET status = 'expired', updated_at = ?
 			WHERE status = 'ready' AND expires_at <= ?
 		`).run(timestampText, timestampText);
+		// 取消或断线后未交齐的专辑也要释放空间，给重试保留一天。
+		db.prepare(`UPDATE shares SET status = 'expired', updated_at = ?
+			WHERE status IN ('awaiting_upload','failed') AND updated_at <= ?
+			AND json_type(metadata_json, '$.albumTracks') = 'array'`).run(timestampText, new Date(timestamp.getTime() - 86400000).toISOString());
 		closeIdleListenSessions.run(timestampText, cutoffText);
 
 		const rows = findTerminalShares.all() as Array<{
 			id: string;
 			media_path: string | null;
+			album_media: string | null;
 			cover_path: string | null;
 		}>;
 		let cleaned = 0;
 		for (const row of rows) {
 			if (activeSessionExists.get(row.id, cutoffText)) continue;
 			const removed = await Promise.all([
+				...albumFiles(row).map(file => rm(file.path, { force: true }).then(() => true, () => false)),
 				row.media_path ? rm(row.media_path, { force: true }).then(() => true, () => false) : true,
 				row.cover_path ? rm(row.cover_path, { force: true }).then(() => true, () => false) : true
 			]);
@@ -1142,6 +1177,11 @@ export function createShareApi(options: ShareApiOptions) {
 	}
 }
 
+type AlbumFile = { path: string; mimeType: string; durationMs: number };
+
+function albumFiles(row: { album_media: string | null }): AlbumFile[] {
+	return row.album_media ? JSON.parse(row.album_media) : [];
+}
 type ShareRow = {
 	id: string;
 	public_token: string;
@@ -1155,6 +1195,7 @@ type ShareRow = {
 	last_opened_at: string | null;
 	revoked_at: string | null;
 	media_path: string | null;
+	album_media: string | null;
 	mime_type: string | null;
 	duration_ms: number | null;
 	error_code: string | null;
@@ -1218,6 +1259,7 @@ function shareDetails(row: ShareRow, publicOrigin: string): Record<string, unkno
 		id: row.id,
 		status: row.status,
 		metadata: JSON.parse(row.metadata_json),
+		...(row.album_media ? { completedTracks: albumFiles(row).length } : {}),
 		...(row.status === 'ready' ? { url: `${publicOrigin}/s/${row.public_token}` } : {}),
 		...(row.expires_at ? { expiresAt: row.expires_at } : {}),
 		...(row.last_opened_at ? { lastOpenedAt: row.last_opened_at } : {}),
@@ -1568,6 +1610,20 @@ function parseMetadata(
 		coverHash = value.coverHash;
 	}
 
+	let albumTracks: ShareMetadata['albumTracks'];
+	if (value.albumTracks !== undefined) {
+		// 专辑只接受逐首上传，不把整张专辑当成一条直链或一段剪辑。
+		if (mode !== 'full' || audio || lyrics.length || !Array.isArray(value.albumTracks) ||
+			!value.albumTracks.length || value.albumTracks.length > 200) return { ok: false, field: 'albumTracks' };
+		albumTracks = [];
+		for (const item of value.albumTracks) {
+			if (!isRecord(item)) return { ok: false, field: 'albumTracks' };
+			const trackId = boundedText(item.trackId, 512), title = boundedText(item.title, 500);
+			if (!trackId || !title || typeof item.artists !== 'string' || item.artists.length > 1000 ||
+				!isIntegerInRange(item.durationMs, 0, maxDurationMs)) return { ok: false, field: 'albumTracks' };
+			albumTracks.push({ trackId, title, artists: item.artists.trim(), durationMs: item.durationMs });
+		}
+	}
 	return {
 		ok: true,
 		value: {
@@ -1576,6 +1632,7 @@ function parseMetadata(
 			sourceId,
 			...(accountId ? { accountId } : {}),
 			trackId,
+			...(albumTracks ? { albumTracks } : {}),
 			...(playbackId ? { playbackId } : {}),
 			quality,
 			template: template as ShareMetadata['template'],
@@ -1834,8 +1891,11 @@ function isIntegerInRange(value: unknown, minimum: number, maximum: number): val
 	return typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum && value <= maximum;
 }
 
-function cardLayoutHeaders(metadata: Pick<ShareMetadata, 'cardLayout'>): Record<string, string> {
-	return metadata.cardLayout?.version === 1 ? { 'X-MyGo-Card-Layout': '1' } : {};
+function cardLayoutHeaders(metadata: Pick<ShareMetadata, 'cardLayout' | 'albumTracks'>): Record<string, string> {
+	return {
+		...(metadata.cardLayout?.version === 1 ? { 'X-MyGo-Card-Layout': '1' } : {}),
+		...(metadata.albumTracks ? { 'X-MyGo-Album': '1' } : {})
+	};
 }
 
 function json(

@@ -30,7 +30,9 @@
 	let playing = $state(false);
 	let currentTimeMs = $state(0);
 	let pendingSeekMs: number | undefined;
-	let durationMs = $state(untrack(() => share.durationMs));
+	const tracks = $derived(share.albumTracks);
+	let index = $state(0);
+	let durationMs = $state(untrack(() => tracks?.[0]?.durationMs ?? share.durationMs));
 	let volume = $state(0.85);
 	let busy = $state(false);
 	let errorMessage = $state('');
@@ -112,7 +114,7 @@
 		clearTimeout(hideTimer);
 		controlsHidden = false;
 		// 暂停时保留播放入口，按住进度条期间也要一直能看到当前位置。
-		if (view === 'stage' && playing && !settingsOpen && !event?.buttons) {
+		if (!tracks && view === 'stage' && playing && !settingsOpen && !event?.buttons) {
 			hideTimer = setTimeout(() => {
 				// 键盘正操作控件时，播放条和为它让位的字幕必须保持同一个可见状态。
 				controlsHidden = !shell?.querySelector(':is(.stage-toolbar, .identity) :focus-visible');
@@ -159,7 +161,7 @@
 				return false;
 			}
 			audioUrl = result.audioUrl;
-			audio.src = result.audioUrl;
+			audio.src = trackUrl();
 			return true;
 		} catch {
 			errorMessage = '暂时无法开始收听，请检查网络后点击播放重试。';
@@ -177,8 +179,8 @@
 		busy = true;
 		errorMessage = '';
 		try {
-			spectrum ??= createAudioSpectrum(audio);
-			const preparingSpectrum = spectrum.prepare();
+			if (!tracks) spectrum ??= createAudioSpectrum(audio);
+			const preparingSpectrum = spectrum?.prepare();
 			if (!(await ensureSession())) return;
 			// 恢复前由服务端核验，不能依靠浏览器已缓冲的音频绕过暂停到期。
 			if (!(await sendActivity(true))) return;
@@ -240,7 +242,7 @@
 			return;
 		}
 		if (playing || audio?.paused) return;
-		if (view === 'intro') void switchView('stage');
+		if (!tracks && view === 'intro') void switchView('stage');
 		playing = true;
 		errorMessage = '';
 		startActivity();
@@ -252,13 +254,39 @@
 	}
 
 	function onPause() {
-		if (!playing) return;
+		if (!playing || (tracks && (!audio?.paused || audio.ended))) return;
 		playing = false;
 		stopActivity();
 		sendActivity(false);
 	}
 
+	function trackUrl() {
+		if (!tracks) return audioUrl;
+		const url = new URL(audioUrl, location.href);
+		url.searchParams.set('track', String(index));
+		return url.href;
+	}
+
+	function playTrack(next: number) {
+		if (!audio || !tracks?.[next] || busy || disposed || unavailable) return;
+		if (next !== index || audio.ended) {
+			// 只换同一会话内的音频，不重新打开分享，也不把上一曲的待跳转带过来。
+			playing = false;
+			stopActivity();
+			audio.pause();
+			index = next;
+			currentTimeMs = 0;
+			pendingSeekMs = undefined;
+			durationMs = tracks[next].durationMs;
+			if (audioUrl) audio.src = trackUrl();
+		}
+		void togglePlayback();
+	}
 	function onEnded() {
+		if (tracks && audio?.ended && index + 1 < tracks.length) {
+			playTrack(index + 1);
+			return;
+		}
 		playing = false;
 		stopActivity();
 		sendActivity(false);
@@ -334,6 +362,40 @@
 		<ShareWelcome unavailable />
 	{:else}
 
+	{#if tracks}
+		<main class="album">
+			<section class="sleeve">
+				<span class="brand">Oh MyGo Music</span>
+				{#if share.coverUrl && !missingCover}
+					<img src={share.coverUrl} alt="" onerror={() => { missingCover = true; }} />
+				{:else}
+					<div class="disc" aria-hidden="true"></div>
+				{/if}
+				<div><h1>{share.title}</h1><p>{share.artists}</p><small>专辑 · {tracks.length} 首 · {formatTime(share.durationMs)}</small></div>
+			</section>
+			<section class="record-list" aria-label="专辑曲目">
+				<ol>
+					{#each tracks as track, i}
+						<li><button type="button" aria-current={index === i ? 'true' : undefined} disabled={busy} onclick={() => playTrack(i)}>
+							<small>{String(i+1).padStart(2, '0')}</small>
+							<span>{track.title}{#if track.artists && track.artists !== share.artists}<small>{track.artists}</small>{/if}</span>
+							<small>{formatTime(track.durationMs)}</small>
+						</button></li>
+					{/each}
+				</ol>
+				<div class="album-controls">
+					{#if errorMessage}<p role="alert">{errorMessage}</p>{/if}
+					<strong aria-live="polite">{tracks[index].title}</strong>
+					<div><small>{formatTime(currentTimeMs)}</small>
+						<input aria-label="播放进度" type="range" min="0" max={durationMs} value={currentTimeMs} oninput={e => seekTo(e.currentTarget.valueAsNumber)} />
+						<small>{formatTime(durationMs)}</small></div>
+					<div><button disabled={busy || !index} onclick={() => playTrack(index - 1)}>上一首</button>
+						<button class="card-play" disabled={busy} onclick={() => playTrack(index)}>{busy ? '准备中…' : playing ? '暂停' : '播放'}</button>
+						<button disabled={busy || index + 1 === tracks.length} onclick={() => playTrack(index + 1)}>下一首</button></div>
+				</div>
+			</section>
+		</main>
+	{:else}
 	{#if card}
 		<div class="card-view" class:square={share.cardSquare} role="main" hidden={view === 'stage'} aria-label="歌词卡">
 			<header class="card-header">
@@ -491,6 +553,7 @@
 	</main>
 	{/if}
 
+	{/if}
 	<audio
 		bind:this={audio}
 		bind:volume
@@ -506,6 +569,32 @@
 </div>
 
 <style>
+	.album { height: 100%; box-sizing: border-box; max-width: 1080px; margin: auto; display: grid; grid-template-columns: 40% minmax(0,1fr); gap: 7%; padding: clamp(20px,6vh,60px) var(--right) 24px var(--left); overflow: auto; }
+	.sleeve { align-self: center; min-width: 0; overflow-wrap: anywhere; }
+	.sleeve img, .disc { display: block; width: min(100%, 45vh); aspect-ratio: 1; object-fit: cover; border-radius: 10px; margin-top: 24px; }
+	.disc { flex: none; border-radius: 50%; background: radial-gradient(circle,#0c151b 2%,#a4c7c6 2.5% 17%,transparent 17.5%), repeating-radial-gradient(circle,#ffffff09 0 1px,transparent 1px 4px), conic-gradient(#111518,#405258,#15191b,#080b0d,#415055,#111518); }
+	.sleeve h1 { margin: 20px 0 6px; font-size: clamp(24px,3vw,40px); line-height: 1.15; }
+	.sleeve p { margin: 0 0 12px; }
+	.album small { display: block; color: var(--muted); font-size: 13px; font-weight: 400; font-variant-numeric: tabular-nums; }
+	.record-list { display: flex; flex-direction: column; justify-content: center; min-height: 0; }
+	.record-list ol { list-style: none; margin: 0; padding: 4px; overflow: auto; flex: 0 1 auto; max-height: 58dvh; }
+	.record-list li button { width: 100%; gap: 16px; min-height: 56px; border-radius: 8px; padding: 10px 12px; }
+	.record-list li span { flex: 1; min-width: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; font-size: 16px; }
+	.record-list [aria-current] { background: #ffffff1c; }
+	.album-controls { text-align: center; border-top: 1px solid #ffffff25; padding-top: 16px; }
+	.album-controls strong { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+	.album-controls div { display: flex; align-items: center; gap: 10px; justify-content: center; }
+	.album-controls input { flex: 1; min-width: 0; height: 36px; accent-color: white; }
+	.album-controls button:disabled { opacity: .4; cursor: default; }
+	@media (max-width: 700px), (max-height: 510px) {
+		.album { grid-template-columns: minmax(0,1fr); grid-template-rows: auto minmax(205px,1fr); gap: 16px; padding-block: 16px max(12px,env(safe-area-inset-bottom)); }
+		.record-list ol { flex: 1; max-height: none; }
+		.sleeve { display: flex; align-items: center; gap: 16px; }
+		.sleeve .brand { display: none; }
+		.sleeve img, .disc { width: min(26vw,110px); margin: 0; }
+		.sleeve h1 { margin-top: 0; }
+		.album-controls button { padding-inline: 10px; }
+	}
 	.player-shell {
 		--edge: clamp(16px, 4vw, 64px);
 		--left: max(var(--edge), env(safe-area-inset-left));
