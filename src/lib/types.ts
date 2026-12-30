@@ -95,6 +95,7 @@ export type ShareMetadata = ShareStageSnapshot & {
 	cardLayout?: ShareCardLayout;
 	mode: 'full' | 'clip';
 	durationMs: number;
+	albumTracks?: Array<{ title: string; artists: string; durationMs: number }>;
 	lyrics: ShareLyric[];
 	hotComments?: ShareHotComment[];
 	coverUrl?: string;

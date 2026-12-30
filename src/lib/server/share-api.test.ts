@@ -39,6 +39,59 @@ describe('share management HTTP API', () => {
 		await rm(directory, { recursive: true, force: true });
 	});
 
+	// 同一专辑只有一个公开入口；中断不公布半张，重启后按原序续传，撤销覆盖整张。
+	it('publishes an album only after all tracks and binds every range to one album session', async () => {
+		const options = {
+			databasePath: join(directory, 'shares.sqlite'), mediaDirectory: join(directory, 'media'),
+			adminToken: 'local-test-token',
+			mediaProcessor: async (source: string, output: string) => {
+				await copyFile(source, output);
+				return { mimeType: 'audio/mpeg', durationMs: 2500 };
+			}
+		};
+		await api.close();
+		api = createShareApi(options);
+		const tracks = ['Second', 'First'].map(title => ({ title, trackId: 'private-' + title, artists: 'Band', durationMs: 0 }));
+		const album = { ...metadata, albumTracks: tracks };
+		const admin = (path: string, method = 'GET', body?: string) => api.fetch(new Request('http://share.test/api/shares' + path, {
+			method, body, headers: { authorization: 'Bearer local-test-token', 'idempotency-key': 'album-test',
+				'content-type': method === 'PUT' ? 'audio/mpeg' : 'application/json' }
+		}));
+		const lookup = (value = album) => admin('/reuse', 'POST', JSON.stringify(value));
+		expect((await lookup({ ...album, albumTracks: [] })).status).toBe(400);
+		expect((await lookup()).headers.get('X-MyGo-Album')).toBe('1');
+		const { id } = await (await admin('', 'POST', JSON.stringify(album))).json();
+		const status = async () => (await admin('/' + id)).json();
+		const upload = (i: number, data: string) => admin('/' + id + '/audio?track=' + i, 'PUT', data);
+		expect((await upload(1, 'wrong')).status).toBe(409);
+		expect((await upload(0, 'abc')).status).toBe(202);
+		await expect.poll(status).toMatchObject({ completedTracks: 1, status: 'awaiting_upload' });
+		expect(await status()).not.toHaveProperty('url');
+		expect((await lookup()).status).toBe(204);
+		await api.close();
+		api = createShareApi(options);
+		expect((await upload(0, 'again')).status).toBe(409);
+		expect((await upload(1, 'xyz')).status).toBe(202);
+		await expect.poll(status).toMatchObject({ completedTracks: 2, status: 'ready' });
+		expect((await lookup({ ...album, albumTracks: [...tracks].reverse() })).status).toBe(204);
+		const { url } = await (await lookup()).json();
+		const base = 'http://share.test/api/public/' + new URL(url).pathname.split('/').at(-1);
+		const data = await (await api.fetch(new Request(base))).json();
+		expect(data.durationMs).toBe(5000);
+		expect(data.albumTracks).toEqual(tracks.map(({ title, artists }) => ({ title, artists, durationMs: 2500 })));
+		const session = () => api.fetch(new Request(base + '/sessions', { method: 'POST' }));
+		const { audioUrl, sessionId } = await (await session()).json();
+		const read = (i: number) => api.fetch(new Request('http://share.test' + audioUrl + '&track=' + i, { headers: { range: 'bytes=1-2' } }));
+		expect(await (await read(0)).text()).toBe('bc');
+		expect(await (await read(1)).text()).toBe('yz');
+		expect((await read(2)).status).toBe(404);
+		await admin('/' + id, 'DELETE');
+		expect((await session()).status).toBe(410);
+		expect(await (await read(1)).text()).toBe('yz');
+		await api.fetch(new Request(base + '/sessions/' + sessionId + '/close', { method: 'POST' }));
+		await api.sweep();
+		expect(await readdir(options.mediaDirectory)).toEqual([]);
+	});
 	// 打开视图字段已废弃，旧客户端携带它仍能创建分享。
 	it('accepts and drops the retired default view field', async () => {
 		await api.close();
